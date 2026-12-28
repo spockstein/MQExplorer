@@ -32,6 +32,7 @@ MARKETPLACE_README.md
 **/*.test.js
 src/test/**
 test-env/**
+scripts/**
 .vscode-test.mjs
 test-compile.js
 vsc-extension-quickstart.md

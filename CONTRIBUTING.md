@@ -14,7 +14,7 @@ Press F5 in VS Code to start the extension in a second window.
 | Command | What it needs |
 | --- | --- |
 | `npm run lint` | Nothing |
-| `npm run test:unit` | Nothing |
+| `npm run test:unit` | Nothing. Azure and AWS sign-in run against mocks in `src/test/support` |
 | `npm run test:brokers` | All brokers from `test-env` |
 | `npm run test:app` | RabbitMQ from `test-env`. Opens a VS Code window |
 

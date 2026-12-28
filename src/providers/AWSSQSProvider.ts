@@ -123,7 +123,8 @@ export class SsoExpiredError extends Error {
 
 export function explainSignIn(error: unknown, profile: string | undefined): unknown {
     const { name, message } = error as Error;
-    if (/sso/i.test(message) && /expired|invalid|not found|aws sso login|refresh/i.test(message)) {
+    // The last one is a session that was ended in AWS while the saved copy still looks valid
+    if ((/sso/i.test(message) && /expired|invalid|not found|aws sso login|refresh/i.test(message)) || /session token not found or invalid/i.test(message)) {
         return new SsoExpiredError(profile ?? process.env.AWS_PROFILE ?? 'default');
     }
     if (name === 'CredentialsProviderError') {
@@ -240,6 +241,12 @@ export class AWSSQSProvider implements IMQProvider {
 
     /** One cheap call, because creating a client connects to nothing. */
     private async checkSignIn(profile: string | undefined): Promise<void> {
+        try {
+            // On its own, because a refused role or MFA code looks like a missing right to list
+            await this.sqsClient!.config.credentials();
+        } catch (error) {
+            throw explainSignIn(error, profile);
+        }
         try {
             await this.sqsClient!.send(new ListQueuesCommand({ MaxResults: 1 }));
         } catch (error) {

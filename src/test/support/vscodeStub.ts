@@ -4,6 +4,8 @@ import Module = require('module');
 const channel = { appendLine() { /* quiet */ }, append() { /* quiet */ }, show() { /* quiet */ }, dispose() { /* quiet */ } };
 const stub = {
     window: { createOutputChannel: () => channel },
+    // Tests that sign in put their own getSession here
+    authentication: {},
     workspace: { getConfiguration: () => ({ get: (_name: string, fallback: unknown) => fallback }) }
 };
 
