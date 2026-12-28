@@ -39,6 +39,8 @@ const EMULATOR_ADMIN_PORT = 5300;
 /** The SDK cannot send a longer time to live, and Service Bus uses a huge one for "never". */
 const MAX_TTL_MS = 0xffffffff;
 const RENEW_EVERY_MS = 10000;
+/** Longest wait for giving messages back. After a pause the broker may never answer, and locks end by themselves. */
+const RELEASE_MS = 30000;
 
 const LISTING = 'listing queues and reading counts needs the role "Azure Service Bus Data Owner", or a key with Manage. ' +
     'Without it, enter the queue names in the connection profile';
@@ -517,12 +519,17 @@ export class AzureServiceBusProvider implements IMQProvider {
             keepAlive: async () => {
                 const soon = Date.now() + 3 * RENEW_EVERY_MS;
                 await inChunks([...held.values()].filter(m => m.lockedUntilUtc && m.lockedUntilUtc.getTime() < soon),
-                    message => receiver.renewMessageLock(settleable(message)));
+                    // The client saves the new time on the view, not on the message
+                    async message => { message.lockedUntilUtc = await receiver.renewMessageLock(settleable(message)); });
             },
             close: async () => {
-                const notReleased = await inChunks([...held.values()], message => receiver.abandonMessage(settleable(message)));
-                if (notReleased > 0) {
-                    this.log(`${notReleased} messages could not be released now; they return when their lock expires`);
+                const locked = [...held.values()].filter(m => !m.lockedUntilUtc || m.lockedUntilUtc.getTime() > Date.now());
+                let timer: NodeJS.Timeout | undefined;
+                const tooLong = new Promise<undefined>(resolve => { timer = setTimeout(resolve, RELEASE_MS, undefined); });
+                const notReleased = await Promise.race([inChunks(locked, message => receiver.abandonMessage(settleable(message))), tooLong]);
+                clearTimeout(timer);
+                if (notReleased !== 0) {
+                    this.log(`${notReleased ?? 'Some'} messages could not be released now; they return when their lock expires`);
                 }
                 await receiver.close();
             }

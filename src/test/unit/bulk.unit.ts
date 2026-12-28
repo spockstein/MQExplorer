@@ -147,3 +147,13 @@ test('only selected messages are deleted, and missing ones are skipped', async (
     assert.deepEqual([report.ok, report.skipped.map(s => s.id)], [2, ['gone']]);
     assert.deepEqual(broker.dead, ['m0', 'm2']);
 });
+
+test('an error without a message still gives a reason', async () => {
+    const provider = new FakeBroker(1).provider();
+    const open = provider.openSettlement!;
+    provider.openSettlement = async (...args) => ({
+        ...await open(...args), remove: async () => { throw Object.assign(new Error(''), { code: 'ServiceTimeout' }); }
+    });
+    const report = await runBulk(provider, { action: 'delete', from, limit: 1 });
+    assert.deepEqual(report.failed.map(f => f.reason), ['the broker gave no answer (ServiceTimeout)']);
+});

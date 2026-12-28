@@ -20,8 +20,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with: { node-version: 22, cache: npm }
       - run: npm ci
       - run: npm run lint
@@ -29,6 +29,7 @@ jobs:
       - run: npm run package
 
   brokers:
+    name: brokers (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
@@ -36,18 +37,22 @@ jobs:
       matrix:
         include:
           # Service Bus runs alone, because its emulator slows down under load
-          - { script: "test:brokers:others", services: "rabbitmq rabbitmq3 ibmmq ibmmq2 sqs kafka activemq", ready: "http://localhost:9324/?Action=ListQueues" }
-          - { script: "test:brokers:servicebus", services: "servicebus", ready: "http://localhost:5300/health" }
+          - { name: "all but Service Bus", script: "test:brokers:others", services: "rabbitmq rabbitmq3 ibmmq ibmmq2 sqs kafka activemq", ready: "http://localhost:9324/?Action=ListQueues" }
+          - { name: "Service Bus", script: "test:brokers:servicebus", services: "servicebus", ready: "http://localhost:5300/health" }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with: { node-version: 22, cache: npm }
       - run: npm ci
       - run: docker compose -f test-env/docker-compose.yml up -d --wait ${{ matrix.services }}
       - name: Wait for the emulator
         run: curl -sS -o /dev/null --fail --retry 60 --retry-delay 3 --retry-all-errors "${{ matrix.ready }}"
       - run: npx tsc -p .
-      - run: npm run ${{ matrix.script }}
+      - run: npm run ${{ matrix.script }} 2>&1 | tee tests.log
+        shell: bash
+      - name: Show the failed tests on the job page
+        if: failure()
+        run: grep -aE -A 12 "^ *(not ok|✖)" tests.log | head -60 | sed 's/^/::error::/' || true
       - if: failure()
         run: docker compose -f test-env/docker-compose.yml logs --tail 200
 
@@ -55,8 +60,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with: { node-version: 22, cache: npm }
       - run: npm ci
       - run: docker compose -f test-env/docker-compose.yml up -d --wait rabbitmq

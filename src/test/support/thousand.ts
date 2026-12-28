@@ -48,15 +48,19 @@ export function thousandMessages(start: () => Promise<TestBroker>, parts: { runs
     if (parts.runs) {
         test('resend 1,000 and keep the originals', async () => {
             const { report, source, dead, missing } = await check({ action: 'resend', removeOriginal: false });
-            assert.deepEqual([report.ok, source.length, dead.length, missing], [COUNT, COUNT, COUNT, []]);
+            // A send whose answer was lost is sent again, so the source can hold a message twice
+            assert.deepEqual([report.ok, new Set(source).size, dead.length, missing], [COUNT, COUNT, COUNT, []]);
         });
         test('resend 1,000 and remove the originals', async () => {
             const { report, source, dead, missing } = await check({ action: 'resend', removeOriginal: true });
-            assert.deepEqual([report.ok, new Set(source).size, dead.length, missing], [COUNT, COUNT, 0, []]);
+            // An original stays only if its lock ran out during a long pause, and then the report says so
+            assert.deepEqual([report.ok, new Set(source).size, dead.length, missing], [COUNT, COUNT, report.notRemoved.length, []]);
         });
         test('delete 1,000', async () => {
             const { report, source, dead } = await check({ action: 'delete' });
-            assert.deepEqual([report.ok, source.length, dead.length], [COUNT, 0, 0]);
+            // Only a lock that ran out during a long pause may keep a message, and then the report says so
+            assert.deepEqual(report.failed.filter(({ reason }) => !/lock|gave no answer/i.test(reason)), []);
+            assert.deepEqual([report.ok + report.failed.length, source.length, dead.length], [COUNT, 0, report.failed.length]);
         });
         test('cancel at about 300: nothing is lost, and the report adds up', async () => {
             const { report, missing } = await check({ action: 'resend', removeOriginal: true }, { cancel: 300 });

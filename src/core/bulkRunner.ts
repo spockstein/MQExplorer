@@ -107,7 +107,7 @@ async function settle(
             const lost = !session.isConnected();
             report.connectionLost ||= lost;
             report.failed.push({
-                id, reason: lost ? 'the connection was lost while sending; it may have been sent' : (error as Error).message
+                id, reason: lost ? 'the connection was lost while sending; it may have been sent' : reasonOf(error)
             });
             return;
         }
@@ -117,13 +117,19 @@ async function settle(
             await session.remove(held);
         } catch (error) {
             report.connectionLost ||= !session.isConnected();
-            (sender ? report.notRemoved : report.failed).push({ id, reason: (error as Error).message });
+            (sender ? report.notRemoved : report.failed).push({ id, reason: reasonOf(error) });
             if (!sender) {
                 return;
             }
         }
     }
     report.ok++;
+}
+
+/** Service Bus gives an error without a message when an answer never came. */
+function reasonOf(error: unknown): string {
+    const { message, code } = error as { message?: string; code?: string };
+    return message || `the broker gave no answer${code ? ` (${code})` : ''}`;
 }
 
 function reasonStopped(report: BulkReport): string {
