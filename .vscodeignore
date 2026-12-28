@@ -22,6 +22,7 @@ eslint.config.mjs
 docs/**
 PLANNING.MD
 PROGRESS.md
+progress.md
 TASKS.md
 VIDEO_TUTORIALS.md
 MARKETPLACE_README.md
@@ -31,6 +32,9 @@ MARKETPLACE_README.md
 **/*.test.js
 src/test/**
 test-env/**
+.vscode-test.mjs
+test-compile.js
+vsc-extension-quickstart.md
 
 # Dev dependencies in node_modules (keep production deps)
 node_modules/.bin/**
@@ -58,3 +62,7 @@ node_modules/prettier/**
 
 # Local tool settings
 .claude/**
+
+# Loaded from GitHub by the Marketplace page
+images/**
+CONTRIBUTING.md

@@ -9,6 +9,9 @@ export interface IMQProvider {
      */
     readonly supportsMessageDelete?: boolean;
 
+    /** False if the broker cannot empty a queue, so the action is hidden. */
+    readonly supportsClear?: boolean;
+
     /**
      * Connect to the message queue system
      * @param connectionParams Connection parameters specific to the provider
@@ -164,6 +167,181 @@ export interface IMQProvider {
      * @returns Promise that resolves when the channel is stopped
      */
     stopChannel?(channelName: string): Promise<void>;
+
+    /** Where an exchange sends its messages (RabbitMQ). */
+    listBindings?(exchange: string): Promise<BindingInfo[]>;
+
+    /** What the UI may offer. Left out means only the basic operations. */
+    getCapabilities?(): ProviderCapabilities;
+
+    /** Counts without receiving any message. */
+    getCounts?(ref: EntityRef): Promise<EntityCounts>;
+
+    /** One page of messages, from a queue, a subscription or its dead letters. */
+    browse?(ref: EntityRef, options: BrowsePageOptions): Promise<BrowsePage>;
+
+    /** Where these messages would be resent, and what the user should know first. */
+    previewResend?(from: EntityRef, messages: Message[], source?: EntityRef): Promise<ResendPreview>;
+
+    /**
+     * Holds messages so they can be removed one by one. Only runBulk may use this
+     * and openSender; the safety guard blocks direct calls.
+     */
+    openSettlement?(ref: EntityRef, options: SettlementOptions): Promise<SettlementSession>;
+    openSender?(from: EntityRef, source?: EntityRef): Promise<ResendSender>;
+
+    /** Resend or delete many messages. The safety guard adds this to every provider. */
+    runBulk?(request: BulkRequest, hooks?: BulkHooks): Promise<BulkReport>;
+
+    /** Lets the broker move every dead letter back to its source (SQS). */
+    startRedrive?(ref: EntityRef, options?: { maxPerSecond?: number }): Promise<RedriveTask>;
+}
+
+export interface BindingInfo {
+    destination: string;
+    destinationType: 'queue' | 'exchange';
+    routingKey: string;
+    arguments?: Record<string, unknown>;
+}
+
+export interface ProviderCapabilities {
+    /** What browsing does to messages. */
+    browse: 'safe' | 'requeues' | 'hides';
+    deadLetters: boolean;
+    resend: boolean;
+    redrive: boolean;
+}
+
+export interface EntityRef {
+    kind: 'queue' | 'subscription';
+    name: string;
+    topicName?: string;
+    /** Service Bus keeps dead letters in a subqueue. Other brokers use a normal queue. */
+    subQueue?: 'deadLetter';
+}
+
+export interface EntityCounts {
+    active: number;
+    deadLetter?: number;
+    /** Service Bus scheduled, SQS delayed. */
+    scheduled?: number;
+    /** RabbitMQ unacknowledged, SQS not visible. */
+    inFlight?: number;
+    approximate?: boolean;
+}
+
+export interface BrowsePageOptions {
+    limit: number;
+    cursor?: string;
+}
+
+export interface BrowsePage {
+    messages: Message[];
+    /** Left out on the last page. */
+    nextCursor?: string;
+    warnings?: string[];
+}
+
+export interface DeadLetterInfo {
+    reason?: string;
+    description?: string;
+    deliveryCount?: number;
+    deadLetteredAt?: Date;
+    source?: EntityRef;
+    /** Newest first. */
+    history?: Array<{ queue: string; reason: string; count: number; time?: Date }>;
+}
+
+export interface HeldMessage {
+    key: string;
+    message: Message;
+    /** The broker library's own message. */
+    raw: unknown;
+}
+
+export interface SettlementOptions {
+    keys?: string[];
+    /** Without keys: how many messages will be taken. */
+    limit?: number;
+}
+
+export interface SettlementSession {
+    /** An empty array means nothing is left. */
+    receive(max: number): Promise<HeldMessage[]>;
+    /** Resolves once the broker has removed the message. */
+    remove(held: HeldMessage): Promise<void>;
+    isConnected(): boolean;
+    keepAliveMs?: number;
+    keepAlive?(): Promise<void>;
+    /** Why selected messages were not found, if there is more to say than "gone". */
+    missingReason?(key: string): string | undefined;
+    /** Returns everything that was not removed. */
+    close(): Promise<void>;
+}
+
+/** Changes made to one message before it is resent. */
+export interface MessageEdits {
+    body?: string;
+    /** Headers, application properties or attributes to set. Null removes one. */
+    headers?: Record<string, string | number | boolean | null>;
+}
+
+export interface ResendSender {
+    /** How many sends may run at once. 1 keeps the order. */
+    concurrency: number;
+    /** Resolves only when the broker has confirmed that it stored the message. */
+    send(held: HeldMessage, edits?: MessageEdits): Promise<void>;
+    close(): Promise<void>;
+}
+
+export interface ResendPreview {
+    targets: Array<{ name: string; count: number }>;
+    warnings: string[];
+}
+
+export interface BulkRequest {
+    action: 'resend' | 'delete';
+    from: EntityRef;
+    /** The queue the user came from, used when a message does not name its source. */
+    source?: EntityRef;
+    /** Keys of the selected messages. Left out means the first messages up to limit. */
+    keys?: string[];
+    limit?: number;
+    removeOriginal?: boolean;
+    edits?: MessageEdits;
+    /** Goes to the audit log. */
+    note?: string;
+}
+
+export interface BulkHooks {
+    signal?: AbortSignal;
+    onProgress?(finished: number, total: number): void;
+}
+
+export interface BulkFailure {
+    id: string;
+    reason: string;
+}
+
+export interface BulkReport {
+    action: 'resend' | 'delete';
+    from: EntityRef;
+    ok: number;
+    failed: BulkFailure[];
+    /** Resent, but the original could not be removed. These also count as ok. */
+    notRemoved: BulkFailure[];
+    skipped: BulkFailure[];
+    cancelled: boolean;
+    connectionLost: boolean;
+    originalsRemoved: boolean;
+    startedAt: string;
+    finishedAt: string;
+}
+
+export interface RedriveTask {
+    /** A task that is not running any more is done, cancelled or failed. */
+    status(): Promise<{ running: boolean; moved: number; total?: number; failure?: string }>;
+    cancel(): Promise<void>;
 }
 
 /**
@@ -174,6 +352,20 @@ export interface QueueInfo {
     depth?: number;
     type?: string;
     description?: string;
+    counts?: EntityCounts;
+    /** Where this queue's dead letters are. */
+    deadLetters?: Array<{ ref: EntityRef; count?: number; sharedBy: string[] }>;
+    /** Set if dead letters are being lost. */
+    deadLetterWarning?: string;
+    /** Set on a dead-letter queue: the queues that send to it. */
+    deadLetterOf?: string[];
+    /** IBM MQ only. */
+    queueKind?: 'local' | 'remote' | 'alias' | 'model' | 'cluster';
+    remote?: { queue: string; queueManager: string; xmitQueue?: string };
+    aliasTarget?: string;
+    isTransmission?: boolean;
+    /** Why the details are missing, such as a reason code. */
+    unreadable?: string;
 }
 
 /**
@@ -260,6 +452,8 @@ export interface Message {
     timestamp?: Date;
     payload: string | Buffer;
     properties: MessageProperties;
+    sizeBytes?: number;
+    deadLetter?: DeadLetterInfo;
 }
 
 /**

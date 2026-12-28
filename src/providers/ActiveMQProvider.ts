@@ -1,809 +1,267 @@
 import * as vscode from 'vscode';
 import * as stompit from 'stompit';
 import { v4 as uuidv4 } from 'uuid';
-import {
-    IMQProvider,
-    QueueInfo,
-    TopicInfo,
-    BrowseOptions,
-    Message,
-    MessageProperties,
-    QueueProperties,
-    TopicProperties,
-    ChannelInfo,
-    ChannelStatus
+import type {
+    BrowseOptions, IMQProvider, Message, MessageProperties, QueueInfo, QueueProperties, TopicInfo, TopicProperties
 } from './IMQProvider';
-import { ActiveMQConnectionProfile } from '../models/connectionProfile';
+import type { ActiveMQConnectionProfile } from '../models/connectionProfile';
+
+/** How long the broker may be silent before a list counts as complete. */
+const LIST_QUIET_MS = 700;
+/** How long to wait for the first or next message of a browse. */
+const BROWSE_QUIET_MS = 3000;
+
+type Headers = Record<string, string>;
 
 /**
- * ActiveMQ Provider implementation
- * Uses STOMP protocol to communicate with ActiveMQ
+ * ActiveMQ over STOMP. STOMP has no management commands, so queue names come from
+ * the broker's advisory messages, and there are no counts and no clear.
  */
 export class ActiveMQProvider implements IMQProvider {
     private client: stompit.Client | null = null;
     private connectionParams: ActiveMQConnectionProfile['connectionParams'] | null = null;
-    private outputChannel: vscode.OutputChannel;
-    private messageCache: Map<string, Map<string, Message>> = new Map();
-    private context: vscode.ExtensionContext | undefined;
-    private connected: boolean = false;
-    private connectionManager: stompit.ConnectFailover | null = null;
-    private destinations: Map<string, { type: 'queue' | 'topic', info: QueueInfo | TopicInfo }> = new Map();
+    private readonly outputChannel = vscode.window.createOutputChannel('MQExplorer: ActiveMQ Provider');
 
-    constructor() {
-        this.outputChannel = vscode.window.createOutputChannel('MQExplorer: ActiveMQ Provider');
-    }
+    /** STOMP has no way to remove a single message, or to purge a queue. */
+    public readonly supportsMessageDelete = false;
+    public readonly supportsClear = false;
 
-    /**
-     * Connect to ActiveMQ
-     * @param connectionParams Connection parameters
-     * @param context VS Code extension context
-     */
-    public async connect(connectionParams: Record<string, any>, context?: vscode.ExtensionContext): Promise<void> {
-        try {
-            this.log(`Connecting to ActiveMQ at ${connectionParams.host}:${connectionParams.port}`);
-            this.context = context;
-            this.connectionParams = connectionParams as ActiveMQConnectionProfile['connectionParams'];
-
-            // Create connection options
-            const connectOptions: stompit.ConnectOptions = {
-                host: this.connectionParams.host,
-                port: this.connectionParams.port,
-                ssl: this.connectionParams.ssl || false,
-                connectHeaders: this.connectionParams.connectHeaders || {},
-                connectTimeout: this.connectionParams.connectTimeout || 10000
-            };
-
-            // Create a connection manager for failover support
-            const servers = [connectOptions];
-            const reconnectOptions = this.connectionParams.reconnectOpts || {
-                maxReconnects: 10,
-                initialReconnectDelay: 1000,
-                maxReconnectDelay: 30000,
-                useExponentialBackOff: true,
-                maxReconnectAttempts: 10
-            };
-
-            // Connect to ActiveMQ
-            return new Promise((resolve, reject) => {
-                this.connectionManager = new stompit.ConnectFailover(servers, reconnectOptions);
-
-                this.connectionManager.connect((error, client) => {
-                    if (error) {
-                        this.log(`Error connecting to ActiveMQ: ${error.message}`, true);
-                        reject(error);
-                        return;
-                    }
-
-                    this.client = client;
-                    this.connected = true;
-                    this.log('Successfully connected to ActiveMQ');
-
-                    // Set up error handler
-                    client.on('error', (err) => {
-                        this.log(`ActiveMQ client error: ${err.message}`, true);
-                    });
-
-                    resolve();
-                });
-            });
-        } catch (error) {
-            this.log(`Error connecting to ActiveMQ: ${(error as Error).message}`, true);
-            await this.disconnect();
-            throw error;
-        }
-    }
-
-    /**
-     * Disconnect from ActiveMQ
-     */
-    public async disconnect(): Promise<void> {
-        try {
-            this.log('Disconnecting from ActiveMQ');
-
-            if (this.client) {
-                this.client.disconnect();
+    public async connect(connectionParams: Record<string, any>, _context?: vscode.ExtensionContext): Promise<void> {
+        this.log(`Connecting to ActiveMQ at ${connectionParams.host}:${connectionParams.port}`);
+        this.connectionParams = connectionParams as ActiveMQConnectionProfile['connectionParams'];
+        const client = await this.open();
+        client.on('error', error => {
+            this.log(`ActiveMQ connection lost: ${error.message}`, true);
+            if (this.client === client) {
                 this.client = null;
             }
-
-            if (this.connectionManager) {
-                this.connectionManager = null;
-            }
-
-            this.connected = false;
-            this.log('Successfully disconnected from ActiveMQ');
-        } catch (error) {
-            this.log(`Error disconnecting from ActiveMQ: ${(error as Error).message}`, true);
-            throw error;
-        }
+        });
+        this.client = client;
+        this.log('Successfully connected to ActiveMQ');
     }
 
-    /**
-     * Check if connected to ActiveMQ
-     */
+    private open(): Promise<stompit.Client> {
+        const params = this.connectionParams!;
+        const servers: stompit.ConnectOptions[] = [{
+            host: params.host,
+            port: params.port,
+            ssl: params.ssl || false,
+            connectHeaders: params.connectHeaders || {},
+            connectTimeout: params.connectTimeout || 10000
+        }];
+        const reconnect = params.reconnectOpts || {
+            maxReconnects: 10, initialReconnectDelay: 1000, maxReconnectDelay: 30000, useExponentialBackOff: true, maxReconnectAttempts: 10
+        };
+        return new Promise((resolve, reject) => {
+            new stompit.ConnectFailover(servers, reconnect).connect((error, client) => {
+                if (error) {
+                    this.log(`Error connecting to ActiveMQ: ${error.message}`, true);
+                    reject(error);
+                } else {
+                    resolve(client);
+                }
+            });
+        });
+    }
+
+    public async disconnect(): Promise<void> {
+        const client = this.client;
+        this.client = null;
+        client?.disconnect();
+        this.log('Disconnected from ActiveMQ');
+    }
+
     public isConnected(): boolean {
-        return this.connected && this.client !== null;
+        return this.client !== null;
     }
 
-    /**
-     * List queues in ActiveMQ
-     * @param filter Optional filter to limit returned queues
-     */
     public async listQueues(filter?: string): Promise<QueueInfo[]> {
-        try {
-            this.checkConnection();
-            this.log('Listing queues');
-
-            // Get queue information from ActiveMQ
-            return new Promise((resolve, reject) => {
-                // We need to send a management request to get queue information
-                const frame = this.client!.send({
-                    destination: '/queue/ActiveMQ.Management',
-                    'content-type': 'application/json'
-                });
-
-                // Request to list all queues
-                const request = {
-                    type: 'exec',
-                    mbean: 'org.apache.activemq:type=Broker,brokerName=localhost',
-                    operation: 'getQueues'
-                };
-
-                frame.write(JSON.stringify(request));
-                frame.end();
-
-                this.client!.subscribe({
-                    destination: '/temp-queue/response',
-                    ack: 'auto'
-                }, (error, message) => {
-                    if (error) {
-                        this.log(`Error subscribing to response queue: ${error.message}`, true);
-                        reject(error);
-                        return;
-                    }
-
-                    message.readString('utf8', (err, body) => {
-                        if (err) {
-                            this.log(`Error reading message: ${err.message}`, true);
-                            reject(err);
-                            return;
-                        }
-
-                        try {
-                            const response = JSON.parse(body);
-                            const queues: QueueInfo[] = [];
-
-                            if (response.status === 'OK' && Array.isArray(response.value)) {
-                                for (const queueData of response.value) {
-                                    const queueInfo: QueueInfo = {
-                                        name: queueData.name,
-                                        depth: queueData.queueSize || 0,
-                                        type: 'Queue',
-                                        description: `ActiveMQ Queue: ${queueData.name}`
-                                    };
-
-                                    // Store in our destinations map
-                                    this.destinations.set(queueData.name, { type: 'queue', info: queueInfo });
-                                    queues.push(queueInfo);
-                                }
-                            }
-
-                            // Apply filter if provided
-                            const filteredQueues = filter
-                                ? queues.filter(q => q.name.toLowerCase().includes(filter.toLowerCase()))
-                                : queues;
-
-                            this.log(`Found ${filteredQueues.length} queues`);
-                            resolve(filteredQueues);
-                        } catch (parseError) {
-                            this.log(`Error parsing response: ${(parseError as Error).message}`, true);
-                            reject(parseError);
-                        }
-                    });
-                });
-            });
-        } catch (error) {
-            this.log(`Error listing queues: ${(error as Error).message}`, true);
-            throw error;
-        }
+        const names = await this.listNames('Queue', filter);
+        return names.map(name => ({ name, type: 'Queue', description: `ActiveMQ Queue: ${name}` }));
     }
 
-    /**
-     * List topics in ActiveMQ
-     * @param filter Optional filter to limit returned topics
-     */
     public async listTopics(filter?: string): Promise<TopicInfo[]> {
-        try {
-            this.checkConnection();
-            this.log('Listing topics');
+        const names = await this.listNames('Topic', filter);
+        return names.map(name => ({ name, topicString: name, type: 'Topic', description: `ActiveMQ Topic: ${name}`, status: 'Active' }));
+    }
 
-            // Get topic information from ActiveMQ
-            return new Promise((resolve, reject) => {
-                // We need to send a management request to get topic information
-                const frame = this.client!.send({
-                    destination: '/queue/ActiveMQ.Management',
-                    'content-type': 'application/json'
-                });
-
-                // Request to list all topics
-                const request = {
-                    type: 'exec',
-                    mbean: 'org.apache.activemq:type=Broker,brokerName=localhost',
-                    operation: 'getTopics'
-                };
-
-                frame.write(JSON.stringify(request));
-                frame.end();
-
-                this.client!.subscribe({
-                    destination: '/temp-queue/response',
-                    ack: 'auto'
-                }, (error, message) => {
-                    if (error) {
-                        this.log(`Error subscribing to response queue: ${error.message}`, true);
-                        reject(error);
-                        return;
-                    }
-
-                    message.readString('utf8', (err, body) => {
-                        if (err) {
-                            this.log(`Error reading message: ${err.message}`, true);
-                            reject(err);
-                            return;
-                        }
-
-                        try {
-                            const response = JSON.parse(body);
-                            const topics: TopicInfo[] = [];
-
-                            if (response.status === 'OK' && Array.isArray(response.value)) {
-                                for (const topicData of response.value) {
-                                    const topicInfo: TopicInfo = {
-                                        name: topicData.name,
-                                        topicString: topicData.name,
-                                        type: 'Topic',
-                                        description: `ActiveMQ Topic: ${topicData.name}`,
-                                        status: 'Active'
-                                    };
-
-                                    // Store in our destinations map
-                                    this.destinations.set(topicData.name, { type: 'topic', info: topicInfo });
-                                    topics.push(topicInfo);
-                                }
-                            }
-
-                            // Apply filter if provided
-                            const filteredTopics = filter
-                                ? topics.filter(t => t.name.toLowerCase().includes(filter.toLowerCase()))
-                                : topics;
-
-                            this.log(`Found ${filteredTopics.length} topics`);
-                            resolve(filteredTopics);
-                        } catch (parseError) {
-                            this.log(`Error parsing response: ${(parseError as Error).message}`, true);
-                            reject(parseError);
-                        }
-                    });
-                });
-            });
-        } catch (error) {
-            this.log(`Error listing topics: ${(error as Error).message}`, true);
-            throw error;
-        }
+    /** The broker answers a new subscription to this topic with every destination it has. */
+    private async listNames(kind: 'Queue' | 'Topic', filter = ''): Promise<string[]> {
+        this.checkConnection();
+        const names = new Set<string>();
+        await this.collect({
+            destination: `/topic/ActiveMQ.Advisory.${kind}`, ack: 'auto', transformation: 'jms-advisory-json'
+        }, LIST_QUIET_MS, (_headers, body) => {
+            const info = JSON.parse(body.toString('utf8')).DestinationInfo;
+            const name = info?.destination?.string;
+            // 1 means the destination was removed
+            if (name && info.operationType === 1) {
+                names.delete(name);
+            } else if (name && !name.startsWith('ActiveMQ.Advisory.')) {
+                names.add(name);
+            }
+            return false;
+        });
+        this.log(`Found ${names.size} ${kind.toLowerCase()}s`);
+        return [...names].filter(name => name.toLowerCase().includes(filter.toLowerCase())).sort();
     }
 
     /**
-     * Browse messages in a queue (non-destructive peek)
-     * @param queueName Name of the queue to browse
-     * @param options Options for browsing (limit, filter, etc.)
+     * Looks at messages without taking them. The `browser` header asks for that, and
+     * nothing is acknowledged, so a broker that ignores the header keeps them as well.
      */
     public async browseMessages(queueName: string, options?: BrowseOptions): Promise<Message[]> {
+        this.checkConnection();
+        const start = options?.startPosition || 0;
+        const wanted = start + (options?.limit || 10);
+        const messages: Message[] = [];
+        await this.collect({
+            destination: `/queue/${queueName}`, ack: 'client-individual', browser: 'true', 'activemq.prefetchSize': String(wanted),
+        }, BROWSE_QUIET_MS, (headers, body) => {
+            if (headers.browser === 'end') {
+                return true;
+            }
+            messages.push(toMessage(headers, body));
+            return messages.length >= wanted;
+        });
+        const page = messages.slice(start);
+        this.log(`Browsed ${page.length} messages from queue: ${queueName}`);
+        return page;
+    }
+
+    /** Subscribes on a connection of its own, so closing it ends the subscription for sure. */
+    private async collect(headers: Headers, quietMs: number, onMessage: (headers: Headers, body: Buffer) => boolean): Promise<void> {
+        const client = await this.open();
         try {
-            this.checkConnection();
-            this.log(`Browsing messages in queue: ${queueName}`);
-
-            const limit = options?.limit || 10;
-            const startPosition = options?.startPosition || 0;
-
-            return new Promise((resolve, reject) => {
-                const messages: Message[] = [];
-                let messageCount = 0;
-
-                // Subscribe to the queue in browse mode
-                this.client!.subscribe({
-                    destination: `/queue/${queueName}`,
-                    ack: 'auto',
-                    selector: options?.filter
-                }, (error, message) => {
+            await new Promise<void>((resolve, reject) => {
+                let timer = setTimeout(resolve, Math.max(quietMs, 2000));
+                const fail = (error: Error) => { clearTimeout(timer); reject(error); };
+                client.on('error', fail);
+                let done = false;
+                client.subscribe(headers as any, (error, message) => {
                     if (error) {
-                        this.log(`Error subscribing to queue: ${error.message}`, true);
-                        reject(error);
+                        fail(error);
                         return;
                     }
-
-                    message.readString('utf8', (err, body) => {
-                        if (err) {
-                            this.log(`Error reading message: ${err.message}`, true);
+                    const chunks: Buffer[] = [];
+                    message.on('data', (chunk: Buffer) => chunks.push(chunk));
+                    message.on('error', fail);
+                    message.on('end', () => {
+                        if (done) {
                             return;
                         }
-
-                        messageCount++;
-
-                        // Skip messages before the start position
-                        if (messageCount <= startPosition) {
-                            return;
-                        }
-
-                        // Get message headers
-                        const headers = message.headers;
-                        const messageId = headers['message-id'] || uuidv4();
-                        const correlationId = headers['correlation-id'];
-                        const timestamp = headers['timestamp'] ? new Date(parseInt(headers['timestamp'])) : new Date();
-                        const contentType = headers['content-type'];
-                        const replyTo = headers['reply-to'];
-                        const type = headers['type'];
-                        const expiration = headers['expiration'];
-                        const priority = headers['priority'];
-                        const deliveryMode = headers['persistent'] === 'true' ? 2 : 1;
-
-                        // Create a Message object
-                        const mqMessage: Message = {
-                            id: messageId,
-                            correlationId,
-                            timestamp,
-                            payload: body,
-                            properties: {
-                                contentType,
-                                replyTo,
-                                type,
-                                expiration,
-                                priority: priority ? parseInt(priority) : undefined,
-                                deliveryMode,
-                                headers: { ...headers }
-                            }
-                        };
-
-                        messages.push(mqMessage);
-
-                        // Cache the message for later operations
-                        if (!this.messageCache.has(queueName)) {
-                            this.messageCache.set(queueName, new Map());
-                        }
-                        this.messageCache.get(queueName)!.set(messageId, mqMessage);
-
-                        // If we've reached the limit, resolve
-                        if (messages.length >= limit) {
-                            resolve(messages);
-                        }
-                    });
-                });
-
-                // Set a timeout to resolve if we don't get enough messages
-                setTimeout(() => {
-                    if (messages.length === 0) {
-                        this.log(`No messages found in queue: ${queueName}`);
-                    } else {
-                        this.log(`Retrieved ${messages.length} messages from queue: ${queueName}`);
-                    }
-                    resolve(messages);
-                }, 5000);
-            });
-        } catch (error) {
-            this.log(`Error browsing messages: ${(error as Error).message}`, true);
-            throw error;
-        }
-    }
-
-    /**
-     * Put a message to a queue
-     * @param queueName Name of the queue
-     * @param payload Message payload
-     * @param properties Optional message properties
-     */
-    public async putMessage(queueName: string, payload: string | Buffer, properties?: MessageProperties): Promise<void> {
-        try {
-            this.checkConnection();
-            this.log(`Putting message to queue: ${queueName}`);
-
-            // Convert string payload to Buffer if needed
-            const content = typeof payload === 'string' ? payload : payload.toString('utf8');
-
-            // Prepare headers
-            const headers: Record<string, string> = {
-                destination: `/queue/${queueName}`,
-                'content-type': properties?.contentType || 'text/plain'
-            };
-
-            // Add correlation ID if provided
-            if (properties?.correlationId) {
-                headers['correlation-id'] = properties.correlationId;
-            }
-
-            // Add reply-to if provided
-            if (properties?.replyTo) {
-                headers['reply-to'] = properties.replyTo;
-            }
-
-            // Add message type if provided
-            if (properties?.type) {
-                headers['type'] = properties.type;
-            }
-
-            // Add expiration if provided
-            if (properties?.expiration) {
-                headers['expiration'] = properties.expiration.toString();
-            }
-
-            // Add priority if provided
-            if (properties?.priority !== undefined) {
-                headers['priority'] = properties.priority.toString();
-            }
-
-            // Add delivery mode (persistence) if provided
-            if (properties?.deliveryMode !== undefined) {
-                headers['persistent'] = properties.deliveryMode === 2 ? 'true' : 'false';
-            }
-
-            // Add custom headers if provided
-            if (properties?.headers) {
-                for (const [key, value] of Object.entries(properties.headers)) {
-                    headers[key] = String(value);
-                }
-            }
-
-            // Send the message
-            const frame = this.client!.send(headers);
-            frame.write(content);
-            frame.end();
-
-            this.log(`Successfully put message to queue: ${queueName}`);
-        } catch (error) {
-            this.log(`Error putting message: ${(error as Error).message}`, true);
-            throw error;
-        }
-    }
-
-    /**
-     * Publish a message to a topic
-     * @param topicString Topic string to publish to
-     * @param payload Message payload
-     * @param properties Optional message properties
-     */
-    public async publishMessage(topicString: string, payload: string | Buffer, properties?: MessageProperties): Promise<void> {
-        try {
-            this.checkConnection();
-            this.log(`Publishing message to topic: ${topicString}`);
-
-            // Convert string payload to Buffer if needed
-            const content = typeof payload === 'string' ? payload : payload.toString('utf8');
-
-            // Prepare headers
-            const headers: Record<string, string> = {
-                destination: `/topic/${topicString}`,
-                'content-type': properties?.contentType || 'text/plain'
-            };
-
-            // Add correlation ID if provided
-            if (properties?.correlationId) {
-                headers['correlation-id'] = properties.correlationId;
-            }
-
-            // Add reply-to if provided
-            if (properties?.replyTo) {
-                headers['reply-to'] = properties.replyTo;
-            }
-
-            // Add message type if provided
-            if (properties?.type) {
-                headers['type'] = properties.type;
-            }
-
-            // Add expiration if provided
-            if (properties?.expiration) {
-                headers['expiration'] = properties.expiration.toString();
-            }
-
-            // Add priority if provided
-            if (properties?.priority !== undefined) {
-                headers['priority'] = properties.priority.toString();
-            }
-
-            // Add delivery mode (persistence) if provided
-            if (properties?.deliveryMode !== undefined) {
-                headers['persistent'] = properties.deliveryMode === 2 ? 'true' : 'false';
-            }
-
-            // Add custom headers if provided
-            if (properties?.headers) {
-                for (const [key, value] of Object.entries(properties.headers)) {
-                    headers[key] = String(value);
-                }
-            }
-
-            // Send the message
-            const frame = this.client!.send(headers);
-            frame.write(content);
-            frame.end();
-
-            this.log(`Successfully published message to topic: ${topicString}`);
-        } catch (error) {
-            this.log(`Error publishing message: ${(error as Error).message}`, true);
-            throw error;
-        }
-    }
-
-    /**
-     * Clear all messages from a queue
-     * @param queueName Name of the queue to clear
-     */
-    public async clearQueue(queueName: string): Promise<void> {
-        try {
-            this.checkConnection();
-            this.log(`Clearing queue: ${queueName}`);
-
-            // Send a management request to purge the queue
-            return new Promise((resolve, reject) => {
-                const frame = this.client!.send({
-                    destination: '/queue/ActiveMQ.Management',
-                    'content-type': 'application/json'
-                });
-
-                // Request to purge the queue
-                const request = {
-                    type: 'exec',
-                    mbean: `org.apache.activemq:type=Broker,brokerName=localhost,destinationType=Queue,destinationName=${queueName}`,
-                    operation: 'purge'
-                };
-
-                frame.write(JSON.stringify(request));
-                frame.end();
-
-                this.client!.subscribe({
-                    destination: '/temp-queue/response',
-                    ack: 'auto'
-                }, (error, message) => {
-                    if (error) {
-                        this.log(`Error subscribing to response queue: ${error.message}`, true);
-                        reject(error);
-                        return;
-                    }
-
-                    message.readString('utf8', (err, body) => {
-                        if (err) {
-                            this.log(`Error reading message: ${err.message}`, true);
-                            reject(err);
-                            return;
-                        }
-
+                        clearTimeout(timer);
                         try {
-                            const response = JSON.parse(body);
-                            if (response.status === 'OK') {
-                                this.log(`Successfully cleared queue: ${queueName}`);
-                                // Clear the message cache for this queue
-                                this.messageCache.delete(queueName);
-                                resolve();
-                            } else {
-                                const error = new Error(`Failed to clear queue: ${response.status}`);
-                                this.log(error.message, true);
-                                reject(error);
-                            }
-                        } catch (parseError) {
-                            this.log(`Error parsing response: ${(parseError as Error).message}`, true);
-                            reject(parseError);
+                            done = onMessage(message.headers as Headers, Buffer.concat(chunks));
+                        } catch (failure) {
+                            fail(failure as Error);
+                            return;
+                        }
+                        if (done) {
+                            resolve();
+                        } else {
+                            timer = setTimeout(resolve, quietMs);
                         }
                     });
                 });
             });
-        } catch (error) {
-            this.log(`Error clearing queue: ${(error as Error).message}`, true);
-            throw error;
+        } finally {
+            client.removeAllListeners('error');
+            client.on('error', () => undefined);
+            client.destroy();
         }
     }
 
-    /** ActiveMQ has no way to remove a single message. */
-    public readonly supportsMessageDelete = false;
+    public putMessage(queueName: string, payload: string | Buffer, properties?: MessageProperties): Promise<void> {
+        return this.send(`/queue/${queueName}`, payload, properties);
+    }
 
-    public async deleteMessage(queueName: string, messageId: string): Promise<void> {
+    public publishMessage(topicString: string, payload: string | Buffer, properties?: MessageProperties): Promise<void> {
+        return this.send(`/topic/${topicString}`, payload, properties);
+    }
+
+    /** Resolves once the broker has confirmed the message. */
+    private async send(destination: string, payload: string | Buffer, properties: MessageProperties = {}): Promise<void> {
+        this.checkConnection();
+        const client = this.client!;
+        const body = Buffer.from(payload as string);
+        const headers: Headers = { 'content-type': properties.contentType || 'text/plain' };
+        const optional: Array<[string, unknown]> = [
+            ['correlation-id', properties.correlationId], ['reply-to', properties.replyTo], ['type', properties.type],
+            ['expires', properties.expiration], ['priority', properties.priority],
+            ['persistent', properties.deliveryMode === undefined ? undefined : properties.deliveryMode === 2]
+        ];
+        for (const [name, value] of [...optional, ...Object.entries(properties.headers ?? {})]) {
+            if (value !== undefined && value !== '') {
+                headers[name] = String(value);
+            }
+        }
+        headers.destination = destination;
+        // With a length the broker stores bytes, without one it stores text
+        if (!body.equals(Buffer.from(body.toString('utf8')))) {
+            headers['content-length'] = String(body.length);
+        }
+        await new Promise<void>((resolve, reject) => {
+            const lost = (error?: Error) => reject(error ?? new Error('The connection to ActiveMQ was lost while sending'));
+            client.once('error', lost);
+            client.send(headers, { onReceipt: () => { client.removeListener('error', lost); resolve(); } } as any).end(body);
+        });
+        this.log(`Sent a message to ${destination}`);
+    }
+
+    public async clearQueue(_queueName: string): Promise<void> {
+        throw new Error('MQ Explorer cannot clear ActiveMQ queues. Use Purge in the ActiveMQ web console.');
+    }
+
+    public async deleteMessage(_queueName: string, _messageId: string): Promise<void> {
         throw new Error('MQ Explorer cannot delete individual messages from ActiveMQ');
     }
 
-    public async deleteMessages(queueName: string, messageIds: string[]): Promise<void> {
+    public async deleteMessages(_queueName: string, _messageIds: string[]): Promise<void> {
         throw new Error('MQ Explorer cannot delete individual messages from ActiveMQ');
     }
 
-    /**
-     * Get properties of a queue
-     * @param queueName Name of the queue
-     */
     public async getQueueProperties(queueName: string): Promise<QueueProperties> {
-        try {
-            this.checkConnection();
-            this.log(`Getting properties for queue: ${queueName}`);
-
-            // Send a management request to get queue properties
-            return new Promise((resolve, reject) => {
-                const frame = this.client!.send({
-                    destination: '/queue/ActiveMQ.Management',
-                    'content-type': 'application/json'
-                });
-
-                // Request to get queue attributes
-                const request = {
-                    type: 'read',
-                    mbean: `org.apache.activemq:type=Broker,brokerName=localhost,destinationType=Queue,destinationName=${queueName}`
-                };
-
-                frame.write(JSON.stringify(request));
-                frame.end();
-
-                this.client!.subscribe({
-                    destination: '/temp-queue/response',
-                    ack: 'auto'
-                }, (error, message) => {
-                    if (error) {
-                        this.log(`Error subscribing to response queue: ${error.message}`, true);
-                        reject(error);
-                        return;
-                    }
-
-                    message.readString('utf8', (err, body) => {
-                        if (err) {
-                            this.log(`Error reading message: ${err.message}`, true);
-                            reject(err);
-                            return;
-                        }
-
-                        try {
-                            const response = JSON.parse(body);
-                            if (response.status === 'OK' && response.value) {
-                                const queueData = response.value;
-                                const properties: QueueProperties = {
-                                    name: queueName,
-                                    depth: queueData.QueueSize || 0,
-                                    description: `ActiveMQ Queue: ${queueName}`,
-                                    consumerCount: queueData.ConsumerCount || 0,
-                                    producerCount: queueData.ProducerCount || 0,
-                                    dequeueCount: queueData.DequeueCount || 0,
-                                    enqueueCount: queueData.EnqueueCount || 0,
-                                    averageEnqueueTime: queueData.AverageEnqueueTime || 0,
-                                    memoryPercentUsage: queueData.MemoryPercentUsage || 0,
-                                    maxMessageSize: queueData.MaxMessageSize || 0
-                                };
-
-                                this.log(`Retrieved properties for queue: ${queueName}`);
-                                resolve(properties);
-                            } else {
-                                const error = new Error(`Failed to get queue properties: ${response.status}`);
-                                this.log(error.message, true);
-                                reject(error);
-                            }
-                        } catch (parseError) {
-                            this.log(`Error parsing response: ${(parseError as Error).message}`, true);
-                            reject(parseError);
-                        }
-                    });
-                });
-            });
-        } catch (error) {
-            this.log(`Error getting queue properties: ${(error as Error).message}`, true);
-            throw error;
-        }
+        this.checkConnection();
+        return { name: queueName, description: 'ActiveMQ does not give message counts over STOMP. See the ActiveMQ web console.' };
     }
 
-    /**
-     * Get the current depth of a queue
-     * @param queueName Name of the queue
-     */
-    public async getQueueDepth(queueName: string): Promise<number> {
-        try {
-            const properties = await this.getQueueProperties(queueName);
-            return properties.depth || 0;
-        } catch (error) {
-            this.log(`Error getting queue depth: ${(error as Error).message}`, true);
-            throw error;
-        }
+    public async getQueueDepth(_queueName: string): Promise<number> {
+        throw new Error('ActiveMQ does not give message counts over STOMP');
     }
 
-    /**
-     * Get properties of a topic
-     * @param topicName Name of the topic
-     */
     public async getTopicProperties(topicName: string): Promise<TopicProperties> {
-        try {
-            this.checkConnection();
-            this.log(`Getting properties for topic: ${topicName}`);
-
-            // Send a management request to get topic properties
-            return new Promise((resolve, reject) => {
-                const frame = this.client!.send({
-                    destination: '/queue/ActiveMQ.Management',
-                    'content-type': 'application/json'
-                });
-
-                // Request to get topic attributes
-                const request = {
-                    type: 'read',
-                    mbean: `org.apache.activemq:type=Broker,brokerName=localhost,destinationType=Topic,destinationName=${topicName}`
-                };
-
-                frame.write(JSON.stringify(request));
-                frame.end();
-
-                this.client!.subscribe({
-                    destination: '/temp-queue/response',
-                    ack: 'auto'
-                }, (error, message) => {
-                    if (error) {
-                        this.log(`Error subscribing to response queue: ${error.message}`, true);
-                        reject(error);
-                        return;
-                    }
-
-                    message.readString('utf8', (err, body) => {
-                        if (err) {
-                            this.log(`Error reading message: ${err.message}`, true);
-                            reject(err);
-                            return;
-                        }
-
-                        try {
-                            const response = JSON.parse(body);
-                            if (response.status === 'OK' && response.value) {
-                                const topicData = response.value;
-                                const properties: TopicProperties = {
-                                    name: topicName,
-                                    topicString: topicName,
-                                    description: `ActiveMQ Topic: ${topicName}`,
-                                    type: 'Topic',
-                                    status: 'Active',
-                                    consumerCount: topicData.ConsumerCount || 0,
-                                    producerCount: topicData.ProducerCount || 0,
-                                    dequeueCount: topicData.DequeueCount || 0,
-                                    enqueueCount: topicData.EnqueueCount || 0,
-                                    messageCount: topicData.QueueSize || 0
-                                };
-
-                                this.log(`Retrieved properties for topic: ${topicName}`);
-                                resolve(properties);
-                            } else {
-                                const error = new Error(`Failed to get topic properties: ${response.status}`);
-                                this.log(error.message, true);
-                                reject(error);
-                            }
-                        } catch (parseError) {
-                            this.log(`Error parsing response: ${(parseError as Error).message}`, true);
-                            reject(parseError);
-                        }
-                    });
-                });
-            });
-        } catch (error) {
-            this.log(`Error getting topic properties: ${(error as Error).message}`, true);
-            throw error;
-        }
+        this.checkConnection();
+        return { name: topicName, topicString: topicName, type: 'Topic', status: 'Active', description: `ActiveMQ Topic: ${topicName}` };
     }
 
-    /**
-     * Check if connected and throw error if not
-     */
     private checkConnection(): void {
         if (!this.isConnected()) {
             throw new Error('Not connected to ActiveMQ');
         }
     }
 
-    /**
-     * Log a message to the output channel
-     */
-    private log(message: string, isError: boolean = false): void {
-        const timestamp = new Date().toISOString();
-        const logMessage = `[${timestamp}] ${message}`;
-
-        this.outputChannel.appendLine(logMessage);
-
-        if (isError) {
-            console.error(logMessage);
-        } else {
-            console.log(logMessage);
-        }
+    private log(message: string, isError = false): void {
+        const line = `[${new Date().toISOString()}] ${message}`;
+        this.outputChannel.appendLine(line);
+        (isError ? console.error : console.log)(line);
     }
+}
+
+function toMessage(headers: Headers, body: Buffer): Message {
+    return {
+        id: headers['message-id'] || uuidv4(),
+        correlationId: headers['correlation-id'],
+        timestamp: headers.timestamp ? new Date(Number(headers.timestamp)) : undefined,
+        payload: body,
+        properties: {
+            contentType: headers['content-type'],
+            replyTo: headers['reply-to'],
+            type: headers.type,
+            expiration: headers.expires && headers.expires !== '0' ? headers.expires : undefined,
+            priority: headers.priority ? Number(headers.priority) : undefined,
+            deliveryMode: headers.persistent === 'true' ? 2 : 1,
+            headers: { ...headers }
+        }
+    };
 }

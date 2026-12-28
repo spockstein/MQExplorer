@@ -1,0 +1,63 @@
+name: CI
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run test:unit
+      - run: npm run package
+
+  brokers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Service Bus runs alone, because its emulator slows down under load
+          - { script: "test:brokers:others", services: "rabbitmq rabbitmq3 ibmmq ibmmq2 sqs kafka activemq", ready: "http://localhost:9324/?Action=ListQueues" }
+          - { script: "test:brokers:servicebus", services: "servicebus", ready: "http://localhost:5300/health" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: docker compose -f test-env/docker-compose.yml up -d --wait ${{ matrix.services }}
+      - name: Wait for the emulator
+        run: curl -sS -o /dev/null --fail --retry 60 --retry-delay 3 --retry-all-errors "${{ matrix.ready }}"
+      - run: npx tsc -p .
+      - run: npm run ${{ matrix.script }}
+      - if: failure()
+        run: docker compose -f test-env/docker-compose.yml logs --tail 200
+
+  app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: docker compose -f test-env/docker-compose.yml up -d --wait rabbitmq
+      - run: xvfb-run -a npm run test:app

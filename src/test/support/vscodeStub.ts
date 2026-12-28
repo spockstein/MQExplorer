@@ -2,7 +2,10 @@
 import Module = require('module');
 
 const channel = { appendLine() { /* quiet */ }, append() { /* quiet */ }, show() { /* quiet */ }, dispose() { /* quiet */ } };
-const stub = { window: { createOutputChannel: () => channel } };
+const stub = {
+    window: { createOutputChannel: () => channel },
+    workspace: { getConfiguration: () => ({ get: (_name: string, fallback: unknown) => fallback }) }
+};
 
 const load = (Module as any)._load;
 (Module as any)._load = function (request: string, ...rest: any[]) {

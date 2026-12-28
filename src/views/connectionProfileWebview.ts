@@ -1,6 +1,11 @@
 import * as vscode from 'vscode';
-import { ConnectionManager } from '../services/connectionManager';
-import { ConnectionProfile, IBMMQConnectionProfile, RabbitMQConnectionProfile, KafkaConnectionProfile, ActiveMQConnectionProfile, AzureServiceBusConnectionProfile, AWSSQSConnectionProfile } from '../models/connectionProfile';
+import { ConnectionManager, createProvider } from '../services/connectionManager';
+import { ConnectionProfile } from '../models/connectionProfile';
+import { migrateProfile, sendsLoginInPlainText } from '../core/profileMigration';
+import { isReadOnly } from '../core/safetyPolicy';
+import { getSetting } from '../settings';
+import { showConnectError } from './operationError';
+import { createNonce, cspMeta, escapeHtml, scriptJson } from './webviewHtml';
 
 /**
  * Manages the webview for connection profile management
@@ -11,6 +16,7 @@ export class ConnectionProfileWebview {
     private connectionManager: ConnectionManager;
     private editingProfile: ConnectionProfile | undefined;
     private defaultProviderType: string = 'ibmmq';
+    private prefill: Partial<ConnectionProfile> | undefined;
 
     constructor(context: vscode.ExtensionContext) {
         this.context = context;
@@ -21,8 +27,10 @@ export class ConnectionProfileWebview {
      * Show the connection profile webview
      * @param profile Optional connection profile to edit
      * @param defaultProviderType Optional default provider type for new profiles
+     * @param prefill Values to start a new profile with
      */
-    public show(profile?: ConnectionProfile, defaultProviderType: string = 'ibmmq'): void {
+    public show(profile?: ConnectionProfile, defaultProviderType: string = 'ibmmq', prefill?: Partial<ConnectionProfile>): void {
+        this.prefill = prefill;
         this.editingProfile = profile;
         this.defaultProviderType = defaultProviderType;
 
@@ -59,6 +67,12 @@ export class ConnectionProfileWebview {
                         break;
                     case 'cancel':
                         this.panel?.dispose();
+                        break;
+                    case 'error':
+                        vscode.window.showErrorMessage(message.message);
+                        break;
+                    case 'info':
+                        vscode.window.showInformationMessage(message.message);
                         break;
                 }
             },
@@ -107,10 +121,8 @@ export class ConnectionProfileWebview {
                 return {
                     host: '',
                     port: 5672,
-                    managementPort: 15672,
                     vhost: '/',
                     username: 'guest',
-                    password: 'guest',
                     useTLS: false
                 };
             case 'kafka':
@@ -137,8 +149,6 @@ export class ConnectionProfileWebview {
                 };
             case 'azureservicebus':
                 return {
-                    connectionString: '',
-                    useAadAuth: false,
                     entityPath: '',
                     retryOptions: {
                         maxRetries: 3,
@@ -149,7 +159,6 @@ export class ConnectionProfileWebview {
             case 'awssqs':
                 return {
                     region: 'us-east-1',
-                    useProfileCredentials: false,
                     maxRetries: 3,
                     retryMode: 'standard'
                 };
@@ -163,11 +172,13 @@ export class ConnectionProfileWebview {
      */
     private getWebviewContent(): string {
         const isEditing = !!this.editingProfile;
-        const profile = this.editingProfile || {
+        const nonce = createNonce();
+        const profile: ConnectionProfile = this.editingProfile || {
             id: '',
             name: '',
             providerType: this.defaultProviderType,
-            connectionParams: this.getDefaultConnectionParams(this.defaultProviderType)
+            ...this.prefill,
+            connectionParams: { ...this.getDefaultConnectionParams(this.defaultProviderType), ...this.prefill?.connectionParams }
         };
 
         // Pre-compute all the values that need type assertions to avoid using 'as' in template literals
@@ -178,10 +189,16 @@ export class ConnectionProfileWebview {
         const azureParams = profile.providerType === 'azureservicebus' ? profile.connectionParams : null;
         const awssqsParams = profile.providerType === 'awssqs' ? profile.connectionParams : null;
 
+        const azureAuth = azureParams?.authMethod ?? (azureParams?.useAadAuth ? 'clientSecret' : 'connectionString');
+        const awsAuth = awssqsParams?.authMethod ?? (awssqsParams?.credentials ? 'keys' : 'profile');
+        const options = (chosen: string, all: Array<[string, string]>) => all.map(([value, label]) =>
+            `<option value="${value}" ${value === chosen ? 'selected' : ''}>${label}</option>`).join('');
+
         return `<!DOCTYPE html>
         <html lang="en">
         <head>
             <meta charset="UTF-8">
+            ${cspMeta(nonce)}
             <meta name="viewport" content="width=device-width, initial-scale=1.0">
             <title>${isEditing ? 'Edit' : 'New'} Connection Profile</title>
             <style>
@@ -198,7 +215,7 @@ export class ConnectionProfileWebview {
                     margin-bottom: 5px;
                     font-weight: bold;
                 }
-                input, select {
+                input, select, textarea {
                     width: 100%;
                     padding: 8px;
                     box-sizing: border-box;
@@ -220,6 +237,14 @@ export class ConnectionProfileWebview {
                 .checkbox-group {
                     display: flex;
                     align-items: center;
+                }
+                textarea {
+                    min-height: 70px;
+                    resize: vertical;
+                    font-family: var(--vscode-editor-font-family);
+                }
+                input::placeholder, textarea::placeholder {
+                    color: var(--vscode-input-placeholderForeground);
                 }
                 .checkbox-group input {
                     width: auto;
@@ -277,7 +302,7 @@ export class ConnectionProfileWebview {
 
             <div class="form-group">
                 <label for="name">Profile Name</label>
-                <input type="text" id="name" value="${profile.name}" required>
+                <input type="text" id="name" value="${escapeHtml(profile.name)}" required>
             </div>
 
             <div class="form-group">
@@ -292,32 +317,52 @@ export class ConnectionProfileWebview {
                 </select>
             </div>
 
+            <div class="form-group">
+                <label for="environment">Environment</label>
+                <select id="environment">
+                    <option value="" ${!profile.environment ? 'selected' : ''}>Not chosen</option>
+                    <option value="local" ${profile.environment === 'local' ? 'selected' : ''}>Local</option>
+                    <option value="test" ${profile.environment === 'test' ? 'selected' : ''}>Test</option>
+                    <option value="prod" ${profile.environment === 'prod' ? 'selected' : ''}>Prod</option>
+                </select>
+            </div>
+
+            <div class="form-group checkbox-group">
+                <input type="checkbox" id="readOnly" ${isReadOnly(profile) ? 'checked' : ''}>
+                <label for="readOnly">Read-only until unlocked</label>
+            </div>
+
+            <div class="form-group checkbox-group" id="allowBrowseGroup">
+                <input type="checkbox" id="allowBrowse" ${profile.allowBrowseWithSideEffects ? 'checked' : ''}>
+                <label for="allowBrowse">Allow browsing while read-only (RabbitMQ and SQS browsing changes messages)</label>
+            </div>
+
             <div id="ibmmqParams" class="provider-specific" style="display: ${profile.providerType === 'ibmmq' ? 'block' : 'none'}">
                 <h2>IBM MQ Connection Parameters</h2>
 
                 <div class="form-group">
                     <label for="queueManager">Queue Manager</label>
-                    <input type="text" id="queueManager" value="${ibmmqParams ? ibmmqParams.queueManager || '' : ''}" required>
+                    <input type="text" id="queueManager" value="${escapeHtml(ibmmqParams ? ibmmqParams.queueManager || '' : '')}" required>
                 </div>
 
                 <div class="form-group">
                     <label for="ibmmq_host">Host</label>
-                    <input type="text" id="ibmmq_host" value="${ibmmqParams ? ibmmqParams.host || '' : ''}" required>
+                    <input type="text" id="ibmmq_host" value="${escapeHtml(ibmmqParams ? ibmmqParams.host || '' : '')}" required>
                 </div>
 
                 <div class="form-group">
                     <label for="ibmmq_port">Port</label>
-                    <input type="number" id="ibmmq_port" value="${ibmmqParams ? ibmmqParams.port || 1414 : 1414}" required>
+                    <input type="number" id="ibmmq_port" value="${escapeHtml(ibmmqParams ? ibmmqParams.port || 1414 : 1414)}" required>
                 </div>
 
                 <div class="form-group">
                     <label for="channel">Channel</label>
-                    <input type="text" id="channel" value="${ibmmqParams ? ibmmqParams.channel || 'SYSTEM.DEF.SVRCONN' : 'SYSTEM.DEF.SVRCONN'}" required>
+                    <input type="text" id="channel" value="${escapeHtml(ibmmqParams ? ibmmqParams.channel || 'SYSTEM.DEF.SVRCONN' : 'SYSTEM.DEF.SVRCONN')}" required>
                 </div>
 
                 <div class="form-group">
                     <label for="ibmmq_username">Username (optional)</label>
-                    <input type="text" id="ibmmq_username" value="${ibmmqParams ? ibmmqParams.username || '' : ''}">
+                    <input type="text" id="ibmmq_username" value="${escapeHtml(ibmmqParams ? ibmmqParams.username || '' : '')}">
                 </div>
 
                 <div class="form-group">
@@ -333,7 +378,7 @@ export class ConnectionProfileWebview {
                 <div class="form-group">
                     <label for="knownQueues">Known Queues (Optional)</label>
                     <div class="known-queues-section">
-                        <textarea id="knownQueues" rows="4" placeholder="Enter queue names separated by commas or new lines&#10;Example: DEV.QUEUE.1, DEV.QUEUE.2, PROD.QUEUE.1">${ibmmqParams && ibmmqParams.knownQueues ? ibmmqParams.knownQueues.join(', ') : ''}</textarea>
+                        <textarea id="knownQueues" rows="4" placeholder="Enter queue names separated by commas or new lines&#10;Example: DEV.QUEUE.1, DEV.QUEUE.2, PROD.QUEUE.1">${escapeHtml(ibmmqParams?.knownQueues?.join(', '))}</textarea>
                         <div class="help-text">
                             <small>💡 Specify queue names you have access to. These will be used as fallback when dynamic discovery fails due to authorization issues.</small>
                         </div>
@@ -350,35 +395,55 @@ export class ConnectionProfileWebview {
 
                 <div class="form-group">
                     <label for="rabbitmq_host">Host</label>
-                    <input type="text" id="rabbitmq_host" value="${rabbitmqParams ? rabbitmqParams.host || '' : ''}" required>
+                    <input type="text" id="rabbitmq_host" value="${escapeHtml(rabbitmqParams ? rabbitmqParams.host || '' : '')}" required>
                 </div>
 
                 <div class="form-group">
                     <label for="rabbitmq_port">Port (AMQP)</label>
-                    <input type="number" id="rabbitmq_port" value="${rabbitmqParams ? rabbitmqParams.port || 5672 : 5672}" required>
+                    <input type="number" id="rabbitmq_port" value="${escapeHtml(rabbitmqParams ? rabbitmqParams.port || 5672 : 5672)}" required>
                 </div>
 
                 <div class="form-group">
-                    <label for="rabbitmq_management_port">Management API Port</label>
-                    <input type="number" id="rabbitmq_management_port" value="${rabbitmqParams ? rabbitmqParams.managementPort || 15672 : 15672}">
+                    <label for="rabbitmq_management_url">Management API URL</label>
+                    <input type="text" id="rabbitmq_management_url" value="${escapeHtml(rabbitmqParams ? rabbitmqParams.managementUrl || '' : '')}" placeholder="Leave empty for https://host:15671 (http://localhost:15672 for a local broker)">
+                </div>
+
+                <div class="form-group">
+                    <label for="rabbitmq_management_username">Management Username (optional)</label>
+                    <input type="text" id="rabbitmq_management_username" value="${escapeHtml(rabbitmqParams ? rabbitmqParams.managementUsername || '' : '')}">
+                </div>
+
+                <div class="form-group">
+                    <label for="rabbitmq_management_password">Management Password (optional)</label>
+                    <input type="password" id="rabbitmq_management_password" placeholder="Only if it has its own username">
+                </div>
+
+                <div class="form-group">
+                    <label for="rabbitmq_management_ca">Management CA Certificate, PEM (optional)</label>
+                    <textarea id="rabbitmq_management_ca" rows="4">${escapeHtml(rabbitmqParams?.managementTls?.ca)}</textarea>
+                </div>
+
+                <div class="form-group checkbox-group">
+                    <input type="checkbox" id="rabbitmq_management_verify" ${rabbitmqParams?.managementTls?.rejectUnauthorized === false ? '' : 'checked'}>
+                    <label for="rabbitmq_management_verify">Check the management API certificate</label>
                     <div class="help-text">
-                        <small>Port for RabbitMQ Management API (default: 15672). Used for browsing messages and queue information.</small>
+                        <small>&nbsp;Turning this off lets anyone on the network read the login.</small>
                     </div>
                 </div>
 
                 <div class="form-group">
                     <label for="vhost">Virtual Host (optional)</label>
-                    <input type="text" id="vhost" value="${rabbitmqParams ? rabbitmqParams.vhost || '/' : '/'}">
+                    <input type="text" id="vhost" value="${escapeHtml(rabbitmqParams ? rabbitmqParams.vhost || '/' : '/')}">
                 </div>
 
                 <div class="form-group">
                     <label for="rabbitmq_username">Username (optional)</label>
-                    <input type="text" id="rabbitmq_username" value="${rabbitmqParams ? rabbitmqParams.username || 'guest' : 'guest'}">
+                    <input type="text" id="rabbitmq_username" value="${escapeHtml(rabbitmqParams ? rabbitmqParams.username || 'guest' : 'guest')}">
                 </div>
 
                 <div class="form-group">
                     <label for="rabbitmq_password">Password (optional)</label>
-                    <input type="password" id="rabbitmq_password" placeholder="Enter password" value="${profile.providerType === 'rabbitmq' ? '' : 'guest'}">
+                    <input type="password" id="rabbitmq_password" placeholder="Enter password">
                 </div>
 
                 <div class="form-group checkbox-group">
@@ -392,12 +457,12 @@ export class ConnectionProfileWebview {
 
                 <div class="form-group">
                     <label for="kafka_brokers">Brokers (comma-separated list of host:port)</label>
-                    <input type="text" id="kafka_brokers" value="${kafkaParams ? kafkaParams.brokers?.join(',') || 'localhost:9092' : 'localhost:9092'}" required>
+                    <input type="text" id="kafka_brokers" value="${escapeHtml(kafkaParams ? kafkaParams.brokers?.join(',') || 'localhost:9092' : 'localhost:9092')}" required>
                 </div>
 
                 <div class="form-group">
                     <label for="kafka_clientId">Client ID (optional)</label>
-                    <input type="text" id="kafka_clientId" value="${kafkaParams ? kafkaParams.clientId || 'mqexplorer' : 'mqexplorer'}">
+                    <input type="text" id="kafka_clientId" value="${escapeHtml(kafkaParams ? kafkaParams.clientId || 'mqexplorer' : 'mqexplorer')}">
                 </div>
 
                 <div class="form-group checkbox-group">
@@ -422,7 +487,7 @@ export class ConnectionProfileWebview {
 
                     <div class="form-group">
                         <label for="kafka_sasl_username">Username</label>
-                        <input type="text" id="kafka_sasl_username" value="${kafkaParams && kafkaParams.sasl ? kafkaParams.sasl.username || '' : ''}">
+                        <input type="text" id="kafka_sasl_username" value="${escapeHtml(kafkaParams && kafkaParams.sasl ? kafkaParams.sasl.username || '' : '')}">
                     </div>
 
                     <div class="form-group">
@@ -433,12 +498,12 @@ export class ConnectionProfileWebview {
 
                 <div class="form-group">
                     <label for="kafka_connectionTimeout">Connection Timeout (ms)</label>
-                    <input type="number" id="kafka_connectionTimeout" value="${kafkaParams ? kafkaParams.connectionTimeout || 30000 : 30000}">
+                    <input type="number" id="kafka_connectionTimeout" value="${escapeHtml(kafkaParams ? kafkaParams.connectionTimeout || 30000 : 30000)}">
                 </div>
 
                 <div class="form-group">
                     <label for="kafka_authenticationTimeout">Authentication Timeout (ms)</label>
-                    <input type="number" id="kafka_authenticationTimeout" value="${kafkaParams ? kafkaParams.authenticationTimeout || 10000 : 10000}">
+                    <input type="number" id="kafka_authenticationTimeout" value="${escapeHtml(kafkaParams ? kafkaParams.authenticationTimeout || 10000 : 10000)}">
                 </div>
             </div>
 
@@ -447,12 +512,12 @@ export class ConnectionProfileWebview {
 
                 <div class="form-group">
                     <label for="activemq_host">Host</label>
-                    <input type="text" id="activemq_host" value="${activemqParams ? activemqParams.host || 'localhost' : 'localhost'}" required>
+                    <input type="text" id="activemq_host" value="${escapeHtml(activemqParams ? activemqParams.host || 'localhost' : 'localhost')}" required>
                 </div>
 
                 <div class="form-group">
                     <label for="activemq_port">Port</label>
-                    <input type="number" id="activemq_port" value="${activemqParams ? activemqParams.port || 61613 : 61613}" required>
+                    <input type="number" id="activemq_port" value="${escapeHtml(activemqParams ? activemqParams.port || 61613 : 61613)}" required>
                 </div>
 
                 <div class="form-group checkbox-group">
@@ -464,7 +529,7 @@ export class ConnectionProfileWebview {
 
                 <div class="form-group">
                     <label for="activemq_login">Login (optional)</label>
-                    <input type="text" id="activemq_login" value="${activemqParams && activemqParams.connectHeaders ? activemqParams.connectHeaders.login || '' : ''}">
+                    <input type="text" id="activemq_login" value="${escapeHtml(activemqParams && activemqParams.connectHeaders ? activemqParams.connectHeaders.login || '' : '')}">
                 </div>
 
                 <div class="form-group">
@@ -474,39 +539,39 @@ export class ConnectionProfileWebview {
 
                 <div class="form-group">
                     <label for="activemq_host_header">Host Header (optional)</label>
-                    <input type="text" id="activemq_host_header" value="${activemqParams && activemqParams.connectHeaders ? activemqParams.connectHeaders.host || '' : ''}">
+                    <input type="text" id="activemq_host_header" value="${escapeHtml(activemqParams && activemqParams.connectHeaders ? activemqParams.connectHeaders.host || '' : '')}">
                 </div>
 
                 <div class="form-group">
                     <label for="activemq_heart_beat">Heart Beat (optional, format: cx,cy)</label>
-                    <input type="text" id="activemq_heart_beat" value="${activemqParams && activemqParams.connectHeaders ? activemqParams.connectHeaders['heart-beat'] || '10000,10000' : '10000,10000'}">
+                    <input type="text" id="activemq_heart_beat" value="${escapeHtml(activemqParams && activemqParams.connectHeaders ? activemqParams.connectHeaders['heart-beat'] || '10000,10000' : '10000,10000')}">
                 </div>
 
                 <div class="form-group">
                     <label for="activemq_accept_version">Accept Version (optional)</label>
-                    <input type="text" id="activemq_accept_version" value="${activemqParams && activemqParams.connectHeaders ? activemqParams.connectHeaders['accept-version'] || '1.0,1.1,1.2' : '1.0,1.1,1.2'}">
+                    <input type="text" id="activemq_accept_version" value="${escapeHtml(activemqParams && activemqParams.connectHeaders ? activemqParams.connectHeaders['accept-version'] || '1.0,1.1,1.2' : '1.0,1.1,1.2')}">
                 </div>
 
                 <div class="form-group">
                     <label for="activemq_connect_timeout">Connection Timeout (ms)</label>
-                    <input type="number" id="activemq_connect_timeout" value="${activemqParams ? activemqParams.connectTimeout || 10000 : 10000}">
+                    <input type="number" id="activemq_connect_timeout" value="${escapeHtml(activemqParams ? activemqParams.connectTimeout || 10000 : 10000)}">
                 </div>
 
                 <h3>Reconnect Options</h3>
 
                 <div class="form-group">
                     <label for="activemq_max_reconnects">Max Reconnects</label>
-                    <input type="number" id="activemq_max_reconnects" value="${activemqParams && activemqParams.reconnectOpts ? activemqParams.reconnectOpts.maxReconnects || 10 : 10}">
+                    <input type="number" id="activemq_max_reconnects" value="${escapeHtml(activemqParams && activemqParams.reconnectOpts ? activemqParams.reconnectOpts.maxReconnects || 10 : 10)}">
                 </div>
 
                 <div class="form-group">
                     <label for="activemq_initial_reconnect_delay">Initial Reconnect Delay (ms)</label>
-                    <input type="number" id="activemq_initial_reconnect_delay" value="${activemqParams && activemqParams.reconnectOpts ? activemqParams.reconnectOpts.initialReconnectDelay || 1000 : 1000}">
+                    <input type="number" id="activemq_initial_reconnect_delay" value="${escapeHtml(activemqParams && activemqParams.reconnectOpts ? activemqParams.reconnectOpts.initialReconnectDelay || 1000 : 1000)}">
                 </div>
 
                 <div class="form-group">
                     <label for="activemq_max_reconnect_delay">Max Reconnect Delay (ms)</label>
-                    <input type="number" id="activemq_max_reconnect_delay" value="${activemqParams && activemqParams.reconnectOpts ? activemqParams.reconnectOpts.maxReconnectDelay || 30000 : 30000}">
+                    <input type="number" id="activemq_max_reconnect_delay" value="${escapeHtml(activemqParams && activemqParams.reconnectOpts ? activemqParams.reconnectOpts.maxReconnectDelay || 30000 : 30000)}">
                 </div>
 
                 <div class="form-group checkbox-group">
@@ -516,72 +581,77 @@ export class ConnectionProfileWebview {
 
                 <div class="form-group">
                     <label for="activemq_max_reconnect_attempts">Max Reconnect Attempts</label>
-                    <input type="number" id="activemq_max_reconnect_attempts" value="${activemqParams && activemqParams.reconnectOpts ? activemqParams.reconnectOpts.maxReconnectAttempts || 10 : 10}">
+                    <input type="number" id="activemq_max_reconnect_attempts" value="${escapeHtml(activemqParams && activemqParams.reconnectOpts ? activemqParams.reconnectOpts.maxReconnectAttempts || 10 : 10)}">
                 </div>
             </div>
 
             <div id="azureservicebusParams" class="provider-specific" style="display: ${profile.providerType === 'azureservicebus' ? 'block' : 'none'}">
                 <h2>Azure Service Bus Connection Parameters</h2>
 
-                <div class="form-group checkbox-group">
-                    <input type="checkbox" id="azure_use_connection_string" ${azureParams && azureParams.connectionString ? 'checked' : 'checked'}>
-                    <label for="azure_use_connection_string">Use Connection String</label>
+                <div class="form-group">
+                    <label for="azure_auth">Sign in with</label>
+                    <select id="azure_auth">
+                        ${options(azureAuth, [['connectionString', 'Connection string'], ['vscode', 'Microsoft Entra ID, with my VS Code account'], ['clientSecret', 'Microsoft Entra ID, with a client secret']])}
+                    </select>
                 </div>
 
-                <div id="azure_connection_string_params" style="display: ${azureParams && azureParams.connectionString ? 'block' : 'block'}">
-                    <div class="form-group">
-                        <label for="azure_connection_string">Connection String</label>
-                        <input type="password" id="azure_connection_string" placeholder="Enter connection string" required>
-                    </div>
+                <div class="form-group" data-auth="connectionString">
+                    <label for="azure_connection_string">Connection String</label>
+                    <input type="password" id="azure_connection_string" placeholder="${isEditing ? 'Leave empty to keep the saved one' : 'Enter connection string'}">
                 </div>
 
-                <div class="form-group checkbox-group">
-                    <input type="checkbox" id="azure_use_aad_auth" ${azureParams && azureParams.useAadAuth ? 'checked' : ''}>
-                    <label for="azure_use_aad_auth">Use Azure Active Directory Authentication</label>
+                <div class="form-group" data-auth="vscode clientSecret">
+                    <label for="azure_namespace">Namespace</label>
+                    <input type="text" id="azure_namespace" value="${escapeHtml(azureParams?.fullyQualifiedNamespace)}" placeholder="my-namespace.servicebus.windows.net">
                 </div>
 
-                <div id="azure_aad_params" style="display: ${azureParams && azureParams.useAadAuth ? 'block' : 'none'}">
-                    <div class="form-group">
-                        <label for="azure_namespace">Fully Qualified Namespace</label>
-                        <input type="text" id="azure_namespace" value="${azureParams ? azureParams.fullyQualifiedNamespace || '' : ''}" placeholder="e.g., myservicebus.servicebus.windows.net">
-                    </div>
+                <div class="form-group" data-auth="vscode clientSecret">
+                    <label for="azure_tenant_id">Tenant ID</label>
+                    <input type="text" id="azure_tenant_id" value="${escapeHtml(azureParams?.credential?.tenantId || azureParams?.tenantId)}" aria-describedby="azure_tenant_hint">
+                    <span class="hint" id="azure_tenant_hint">With a VS Code account this is only needed for a tenant that is not your default</span>
+                </div>
 
-                    <div class="form-group">
-                        <label for="azure_tenant_id">Tenant ID</label>
-                        <input type="text" id="azure_tenant_id" value="${azureParams && azureParams.credential ? azureParams.credential.tenantId || '' : ''}">
-                    </div>
+                <div class="form-group" data-auth="clientSecret">
+                    <label for="azure_client_id">Client ID</label>
+                    <input type="text" id="azure_client_id" value="${escapeHtml(azureParams?.credential?.clientId)}">
+                </div>
 
-                    <div class="form-group">
-                        <label for="azure_client_id">Client ID</label>
-                        <input type="text" id="azure_client_id" value="${azureParams && azureParams.credential ? azureParams.credential.clientId || '' : ''}">
-                    </div>
+                <div class="form-group" data-auth="clientSecret">
+                    <label for="azure_client_secret">Client Secret</label>
+                    <input type="password" id="azure_client_secret" placeholder="${isEditing ? 'Leave empty to keep the saved one' : 'Enter client secret'}">
+                </div>
 
-                    <div class="form-group">
-                        <label for="azure_client_secret">Client Secret</label>
-                        <input type="password" id="azure_client_secret" placeholder="Enter client secret">
-                    </div>
+                <div class="form-group">
+                    <label for="azure_known_queues">Queue names (optional)</label>
+                    <input type="text" id="azure_known_queues" value="${escapeHtml(azureParams?.knownQueues?.join(', '))}" placeholder="orders, invoices" aria-describedby="azure_known_hint">
+                    <span class="hint" id="azure_known_hint">Used when your role does not allow listing. Listing needs "Azure Service Bus Data Owner"</span>
+                </div>
+
+                <div class="form-group">
+                    <label for="azure_known_subscriptions">Subscriptions (optional)</label>
+                    <input type="text" id="azure_known_subscriptions" value="${escapeHtml(azureParams?.knownSubscriptions?.join(', '))}" placeholder="topic/subscription, topic/other">
                 </div>
 
                 <div class="form-group">
                     <label for="azure_entity_path">Entity Path (Queue or Topic name, optional)</label>
-                    <input type="text" id="azure_entity_path" value="${azureParams ? azureParams.entityPath || '' : ''}">
+                    <input type="text" id="azure_entity_path" value="${escapeHtml(azureParams?.entityPath)}">
                 </div>
 
                 <h3>Retry Options</h3>
 
                 <div class="form-group">
                     <label for="azure_max_retries">Max Retries</label>
-                    <input type="number" id="azure_max_retries" value="${azureParams && azureParams.retryOptions ? azureParams.retryOptions.maxRetries || 3 : 3}">
+                    <input type="number" id="azure_max_retries" value="${escapeHtml(azureParams && azureParams.retryOptions ? azureParams.retryOptions.maxRetries || 3 : 3)}">
                 </div>
 
                 <div class="form-group">
                     <label for="azure_retry_delay">Retry Delay (ms)</label>
-                    <input type="number" id="azure_retry_delay" value="${azureParams && azureParams.retryOptions ? azureParams.retryOptions.retryDelayInMs || 1000 : 1000}">
+                    <input type="number" id="azure_retry_delay" value="${escapeHtml(azureParams && azureParams.retryOptions ? azureParams.retryOptions.retryDelayInMs || 1000 : 1000)}">
                 </div>
 
                 <div class="form-group">
                     <label for="azure_max_retry_delay">Max Retry Delay (ms)</label>
-                    <input type="number" id="azure_max_retry_delay" value="${azureParams && azureParams.retryOptions ? azureParams.retryOptions.maxRetryDelayInMs || 30000 : 30000}">
+                    <input type="number" id="azure_max_retry_delay" value="${escapeHtml(azureParams && azureParams.retryOptions ? azureParams.retryOptions.maxRetryDelayInMs || 30000 : 30000)}">
                 </div>
 
                 <div class="form-group">
@@ -598,53 +668,62 @@ export class ConnectionProfileWebview {
 
                 <div class="form-group">
                     <label for="aws_region">Region</label>
-                    <input type="text" id="aws_region" value="${awssqsParams ? awssqsParams.region || 'us-east-1' : 'us-east-1'}" required>
+                    <input type="text" id="aws_region" value="${escapeHtml(awssqsParams ? awssqsParams.region || 'us-east-1' : 'us-east-1')}" required>
                 </div>
 
-                <div class="form-group checkbox-group">
-                    <input type="checkbox" id="aws_use_profile_credentials" ${awssqsParams && awssqsParams.useProfileCredentials ? 'checked' : ''}>
-                    <label for="aws_use_profile_credentials">Use AWS Credentials from Shared Credentials File</label>
+                <div class="form-group">
+                    <label for="aws_auth">Sign in with</label>
+                    <select id="aws_auth">
+                        ${options(awsAuth, [['profile', 'AWS profile, including IAM Identity Center (SSO)'], ['default', 'Default credential chain'], ['keys', 'Access keys']])}
+                    </select>
                 </div>
 
-                <div id="aws_profile_params" style="display: ${awssqsParams && awssqsParams.useProfileCredentials ? 'block' : 'none'}">
-                    <div class="form-group">
-                        <label for="aws_profile">Profile Name</label>
-                        <input type="text" id="aws_profile" value="${awssqsParams ? awssqsParams.profile || 'default' : 'default'}">
-                    </div>
+                <div class="form-group" data-auth="profile">
+                    <label for="aws_profile">Profile Name</label>
+                    <input type="text" id="aws_profile" value="${escapeHtml(awssqsParams?.profile || 'default')}" aria-describedby="aws_profile_hint">
+                    <span class="hint" id="aws_profile_hint">From your AWS config files. If it needs an MFA code, you are asked when you connect</span>
                 </div>
 
-                <div id="aws_credentials_params" style="display: ${awssqsParams && !awssqsParams.useProfileCredentials ? 'block' : 'block'}">
-                    <div class="form-group">
-                        <label for="aws_access_key_id">Access Key ID</label>
-                        <input type="text" id="aws_access_key_id" value="${awssqsParams && awssqsParams.credentials ? awssqsParams.credentials.accessKeyId || '' : ''}">
-                    </div>
+                <div class="form-group" data-auth="default">
+                    <span class="hint">Uses environment variables, your default profile or the role of this machine, in the order the AWS tools use.</span>
+                </div>
 
-                    <div class="form-group">
-                        <label for="aws_secret_access_key">Secret Access Key</label>
-                        <input type="password" id="aws_secret_access_key" placeholder="Enter secret access key">
-                    </div>
+                <div class="form-group" data-auth="keys">
+                    <label for="aws_access_key_id">Access Key ID</label>
+                    <input type="text" id="aws_access_key_id" value="${escapeHtml(awssqsParams?.credentials?.accessKeyId)}">
+                </div>
 
-                    <div class="form-group">
-                        <label for="aws_session_token">Session Token (optional)</label>
-                        <input type="password" id="aws_session_token" value="${awssqsParams && awssqsParams.credentials ? awssqsParams.credentials.sessionToken || '' : ''}">
-                    </div>
+                <div class="form-group" data-auth="keys">
+                    <label for="aws_secret_access_key">Secret Access Key</label>
+                    <input type="password" id="aws_secret_access_key" placeholder="${isEditing ? 'Leave empty to keep the saved one' : 'Enter secret access key'}">
+                </div>
+
+                <div class="form-group" data-auth="keys">
+                    <label for="aws_session_token">Session Token (optional)</label>
+                    <input type="password" id="aws_session_token">
+                </div>
+
+                <div class="form-group">
+                    <label for="aws_known_queues">Queue names (optional)</label>
+                    <input type="text" id="aws_known_queues" value="${escapeHtml(awssqsParams?.knownQueues?.join(', '))}" placeholder="orders, invoices" aria-describedby="aws_known_hint">
+                    <span class="hint" id="aws_known_hint">Used when your permissions do not include sqs:ListQueues</span>
                 </div>
 
                 <div class="form-group">
                     <label for="aws_endpoint">Custom Endpoint URL (optional)</label>
-                    <input type="text" id="aws_endpoint" value="${awssqsParams ? awssqsParams.endpoint || '' : ''}" placeholder="e.g., http://localhost:4566 for LocalStack">
+                    <input type="text" id="aws_endpoint" value="${escapeHtml(awssqsParams ? awssqsParams.endpoint || '' : '')}" placeholder="e.g., http://localhost:4566 for LocalStack">
                 </div>
 
                 <div class="form-group">
                     <label for="aws_queue_url_prefix">Queue URL Prefix (optional)</label>
-                    <input type="text" id="aws_queue_url_prefix" value="${awssqsParams ? awssqsParams.queueUrlPrefix || '' : ''}" placeholder="e.g., https://sqs.us-east-1.amazonaws.com/123456789012">
+                    <input type="text" id="aws_queue_url_prefix" value="${escapeHtml(awssqsParams ? awssqsParams.queueUrlPrefix || '' : '')}" placeholder="e.g., https://sqs.us-east-1.amazonaws.com/123456789012">
                 </div>
 
                 <h3>Retry Options</h3>
 
                 <div class="form-group">
                     <label for="aws_max_retries">Max Retries</label>
-                    <input type="number" id="aws_max_retries" value="${awssqsParams ? awssqsParams.maxRetries || 3 : 3}">
+                    <input type="number" id="aws_max_retries" value="${escapeHtml(awssqsParams ? awssqsParams.maxRetries || 3 : 3)}">
                 </div>
 
                 <div class="form-group">
@@ -662,9 +741,10 @@ export class ConnectionProfileWebview {
                 <button id="cancelBtn">Cancel</button>
             </div>
 
-            <script>
+            <script nonce="${nonce}">
                 (function() {
                     const vscode = acquireVsCodeApi();
+                    const isEditing = ${scriptJson(isEditing)};
 
                     // Initialize form based on selected provider type when page loads
                     // Run immediately since the DOM is already loaded in a webview
@@ -680,13 +760,46 @@ export class ConnectionProfileWebview {
                     });
 
                     // If this is a new profile (not editing), initialize form fields with default values
-                    if (!"${profile.id}") {
+                    if (!${scriptJson(profile.id)}) {
                         // We'll initialize the form fields after all functions are defined
                         setTimeout(() => {
                             if (typeof setDefaultValues === 'function') {
                                 setDefaultValues(providerType);
                             }
                         }, 0);
+                    }
+
+                    function readManagement() {
+                        const value = id => document.getElementById(id).value.trim() || undefined;
+                        const ca = value('rabbitmq_management_ca');
+                        const verify = document.getElementById('rabbitmq_management_verify').checked;
+                        return {
+                            managementUrl: value('rabbitmq_management_url'),
+                            managementUsername: value('rabbitmq_management_username'),
+                            managementPassword: document.getElementById('rabbitmq_management_password').value || undefined,
+                            managementTls: ca || !verify ? { ca, rejectUnauthorized: verify } : undefined
+                        };
+                    }
+
+                    // Fields shared by every provider
+                    function readSafety() {
+                        return {
+                            environment: document.getElementById('environment').value || undefined,
+                            readOnly: document.getElementById('readOnly').checked,
+                            allowBrowseWithSideEffects: document.getElementById('allowBrowse').checked || undefined
+                        };
+                    }
+
+                    document.getElementById('environment').addEventListener('change', event => {
+                        document.getElementById('readOnly').checked =
+                            event.target.value === 'prod' && ${scriptJson(getSetting('safety.prodReadOnlyByDefault'))};
+                    });
+
+                    // An empty secret means "keep the saved one"
+                    if (isEditing) {
+                        document.querySelectorAll('input[type="password"]').forEach(input => {
+                            input.placeholder = 'Leave empty to keep the saved value';
+                        });
                     }
 
                     // Function to update provider-specific parameters visibility
@@ -729,9 +842,10 @@ export class ConnectionProfileWebview {
                         }
 
                         let newProfile = {
-                            id: "${profile.id}",
+                            id: ${scriptJson(profile.id)},
                             name,
-                            providerType
+                            providerType,
+                            ...readSafety()
                         };
 
                         // Add provider-specific parameters
@@ -769,7 +883,7 @@ export class ConnectionProfileWebview {
                         } else if (providerType === 'rabbitmq') {
                             const host = document.getElementById('rabbitmq_host').value;
                             const port = parseInt(document.getElementById('rabbitmq_port').value, 10);
-                            const managementPort = parseInt(document.getElementById('rabbitmq_management_port').value, 10);
+                            const management = readManagement();
                             const vhost = document.getElementById('vhost').value;
                             const username = document.getElementById('rabbitmq_username').value;
                             const password = document.getElementById('rabbitmq_password').value;
@@ -786,10 +900,10 @@ export class ConnectionProfileWebview {
                             newProfile.connectionParams = {
                                 host,
                                 port,
-                                managementPort: managementPort || 15672,
+                                ...management,
                                 vhost: vhost || '/',
                                 username: username || 'guest',
-                                password: password || 'guest',
+                                password: password || undefined,
                                 useTLS
                             };
                         } else if (providerType === 'kafka') {
@@ -909,133 +1023,12 @@ export class ConnectionProfileWebview {
                                 useExponentialBackOff,
                                 maxReconnectAttempts
                             };
-                        } else if (providerType === 'azureservicebus') {
-                            // Get connection method
-                            const useConnectionString = document.getElementById('azure_use_connection_string').checked;
-                            const useAadAuth = document.getElementById('azure_use_aad_auth').checked;
-
-                            // Get common parameters
-                            const entityPath = document.getElementById('azure_entity_path').value;
-
-                            // Get retry options
-                            const maxRetries = parseInt(document.getElementById('azure_max_retries').value, 10);
-                            const retryDelay = parseInt(document.getElementById('azure_retry_delay').value, 10);
-                            const maxRetryDelay = parseInt(document.getElementById('azure_max_retry_delay').value, 10);
-                            const retryMode = document.getElementById('azure_retry_mode').value;
-
-                            // Create connection params
-                            newProfile.connectionParams = {
-                                entityPath: entityPath || undefined,
-                                useAadAuth,
-                                retryOptions: {
-                                    maxRetries,
-                                    retryDelayInMs: retryDelay,
-                                    maxRetryDelayInMs: maxRetryDelay,
-                                    mode: retryMode
-                                }
-                            };
-
-                            // Add connection string if using it
-                            if (useConnectionString) {
-                                const connectionString = document.getElementById('azure_connection_string').value;
-
-                                if (!connectionString) {
-                                    vscode.postMessage({
-                                        command: 'error',
-                                        message: 'Connection string is required when using connection string authentication'
-                                    });
-                                    return;
-                                }
-
-                                newProfile.connectionParams.connectionString = connectionString;
-                            }
-
-                            // Add AAD credentials if using them
-                            if (useAadAuth) {
-                                const namespace = document.getElementById('azure_namespace').value;
-                                const tenantId = document.getElementById('azure_tenant_id').value;
-                                const clientId = document.getElementById('azure_client_id').value;
-                                const clientSecret = document.getElementById('azure_client_secret').value;
-
-                                if (!namespace || !tenantId || !clientId || !clientSecret) {
-                                    vscode.postMessage({
-                                        command: 'error',
-                                        message: 'Namespace, Tenant ID, Client ID, and Client Secret are required when using AAD authentication'
-                                    });
-                                    return;
-                                }
-
-                                newProfile.connectionParams.fullyQualifiedNamespace = namespace;
-                                newProfile.connectionParams.credential = {
-                                    tenantId,
-                                    clientId,
-                                    clientSecret
-                                };
-                            }
-
-                            // Ensure we have at least one authentication method
-                            if (!useConnectionString && !useAadAuth) {
-                                vscode.postMessage({
-                                    command: 'error',
-                                    message: 'You must select at least one authentication method (Connection String or AAD)'
-                                });
+                        } else if (providerType === 'azureservicebus' || providerType === 'awssqs') {
+                            const params = providerType === 'awssqs' ? readAws() : readAzure();
+                            if (!params) {
                                 return;
                             }
-                        } else if (providerType === 'awssqs') {
-                            // Get region
-                            const region = document.getElementById('aws_region').value;
-
-                            if (!region) {
-                                vscode.postMessage({
-                                    command: 'error',
-                                    message: 'Region is required'
-                                });
-                                return;
-                            }
-
-                            // Get authentication method
-                            const useProfileCredentials = document.getElementById('aws_use_profile_credentials').checked;
-
-                            // Get optional parameters
-                            const endpoint = document.getElementById('aws_endpoint').value;
-                            const queueUrlPrefix = document.getElementById('aws_queue_url_prefix').value;
-                            const maxRetries = parseInt(document.getElementById('aws_max_retries').value, 10);
-                            const retryMode = document.getElementById('aws_retry_mode').value;
-
-                            // Create connection params
-                            newProfile.connectionParams = {
-                                region,
-                                useProfileCredentials,
-                                endpoint: endpoint || undefined,
-                                queueUrlPrefix: queueUrlPrefix || undefined,
-                                maxRetries,
-                                retryMode: retryMode
-                            };
-
-                            // Add profile name if using profile credentials
-                            if (useProfileCredentials) {
-                                const profileName = document.getElementById('aws_profile').value;
-                                newProfile.connectionParams.profile = profileName || 'default';
-                            } else {
-                                // Add credentials if not using profile credentials
-                                const accessKeyId = document.getElementById('aws_access_key_id').value;
-                                const secretAccessKey = document.getElementById('aws_secret_access_key').value;
-                                const sessionToken = document.getElementById('aws_session_token').value;
-
-                                if (!accessKeyId || !secretAccessKey) {
-                                    vscode.postMessage({
-                                        command: 'error',
-                                        message: 'Access Key ID and Secret Access Key are required when not using profile credentials'
-                                    });
-                                    return;
-                                }
-
-                                newProfile.connectionParams.credentials = {
-                                    accessKeyId,
-                                    secretAccessKey,
-                                    sessionToken: sessionToken || undefined
-                                };
-                            }
+                            newProfile.connectionParams = params;
                         }
 
                         vscode.postMessage({
@@ -1050,7 +1043,7 @@ export class ConnectionProfileWebview {
                         const providerType = document.getElementById('providerType').value;
 
                         let testProfile = {
-                            id: "${profile.id}",
+                            id: ${scriptJson(profile.id)},
                             name,
                             providerType
                         };
@@ -1082,7 +1075,7 @@ export class ConnectionProfileWebview {
                         } else if (providerType === 'rabbitmq') {
                             const host = document.getElementById('rabbitmq_host').value;
                             const port = parseInt(document.getElementById('rabbitmq_port').value, 10);
-                            const managementPort = parseInt(document.getElementById('rabbitmq_management_port').value, 10);
+                            const management = readManagement();
                             const vhost = document.getElementById('vhost').value;
                             const username = document.getElementById('rabbitmq_username').value;
                             const password = document.getElementById('rabbitmq_password').value;
@@ -1091,10 +1084,10 @@ export class ConnectionProfileWebview {
                             testProfile.connectionParams = {
                                 host,
                                 port,
-                                managementPort: managementPort || 15672,
+                                ...management,
                                 vhost: vhost || '/',
                                 username: username || 'guest',
-                                password: password || 'guest',
+                                password: password || undefined,
                                 useTLS
                             };
                         } else if (providerType === 'kafka') {
@@ -1190,91 +1183,12 @@ export class ConnectionProfileWebview {
                                 useExponentialBackOff,
                                 maxReconnectAttempts
                             };
-                        } else if (providerType === 'azureservicebus') {
-                            // Get connection method
-                            const useConnectionString = document.getElementById('azure_use_connection_string').checked;
-                            const useAadAuth = document.getElementById('azure_use_aad_auth').checked;
-
-                            // Get common parameters
-                            const entityPath = document.getElementById('azure_entity_path').value;
-
-                            // Get retry options
-                            const maxRetries = parseInt(document.getElementById('azure_max_retries').value, 10);
-                            const retryDelay = parseInt(document.getElementById('azure_retry_delay').value, 10);
-                            const maxRetryDelay = parseInt(document.getElementById('azure_max_retry_delay').value, 10);
-                            const retryMode = document.getElementById('azure_retry_mode').value;
-
-                            // Create connection params
-                            testProfile.connectionParams = {
-                                entityPath: entityPath || undefined,
-                                useAadAuth,
-                                retryOptions: {
-                                    maxRetries,
-                                    retryDelayInMs: retryDelay,
-                                    maxRetryDelayInMs: maxRetryDelay,
-                                    mode: retryMode
-                                }
-                            };
-
-                            // Add connection string if using it
-                            if (useConnectionString) {
-                                const connectionString = document.getElementById('azure_connection_string').value;
-                                testProfile.connectionParams.connectionString = connectionString;
+                        } else if (providerType === 'azureservicebus' || providerType === 'awssqs') {
+                            const params = providerType === 'awssqs' ? readAws() : readAzure();
+                            if (!params) {
+                                return;
                             }
-
-                            // Add AAD credentials if using them
-                            if (useAadAuth) {
-                                const namespace = document.getElementById('azure_namespace').value;
-                                const tenantId = document.getElementById('azure_tenant_id').value;
-                                const clientId = document.getElementById('azure_client_id').value;
-                                const clientSecret = document.getElementById('azure_client_secret').value;
-
-                                testProfile.connectionParams.fullyQualifiedNamespace = namespace;
-                                testProfile.connectionParams.credential = {
-                                    tenantId,
-                                    clientId,
-                                    clientSecret
-                                };
-                            }
-                        } else if (providerType === 'awssqs') {
-                            // Get region
-                            const region = document.getElementById('aws_region').value;
-
-                            // Get authentication method
-                            const useProfileCredentials = document.getElementById('aws_use_profile_credentials').checked;
-
-                            // Get optional parameters
-                            const endpoint = document.getElementById('aws_endpoint').value;
-                            const queueUrlPrefix = document.getElementById('aws_queue_url_prefix').value;
-                            const maxRetries = parseInt(document.getElementById('aws_max_retries').value, 10);
-                            const retryMode = document.getElementById('aws_retry_mode').value;
-
-                            // Create connection params
-                            testProfile.connectionParams = {
-                                region,
-                                useProfileCredentials,
-                                endpoint: endpoint || undefined,
-                                queueUrlPrefix: queueUrlPrefix || undefined,
-                                maxRetries,
-                                retryMode: retryMode
-                            };
-
-                            // Add profile name if using profile credentials
-                            if (useProfileCredentials) {
-                                const profileName = document.getElementById('aws_profile').value;
-                                testProfile.connectionParams.profile = profileName || 'default';
-                            } else {
-                                // Add credentials if not using profile credentials
-                                const accessKeyId = document.getElementById('aws_access_key_id').value;
-                                const secretAccessKey = document.getElementById('aws_secret_access_key').value;
-                                const sessionToken = document.getElementById('aws_session_token').value;
-
-                                testProfile.connectionParams.credentials = {
-                                    accessKeyId,
-                                    secretAccessKey,
-                                    sessionToken: sessionToken || undefined
-                                };
-                            }
+                            testProfile.connectionParams = params;
                         }
 
                         vscode.postMessage({
@@ -1302,7 +1216,6 @@ export class ConnectionProfileWebview {
 
                             case 'rabbitmq':
                                 document.getElementById('rabbitmq_port').value = '5672';
-                                document.getElementById('rabbitmq_management_port').value = '15672';
                                 document.getElementById('vhost').value = '/';
                                 document.getElementById('rabbitmq_username').value = 'guest';
                                 document.getElementById('rabbitmq_password').value = 'guest';
@@ -1333,25 +1246,6 @@ export class ConnectionProfileWebview {
                                 document.getElementById('activemq_max_reconnect_attempts').value = '10';
                                 break;
 
-                            case 'azureservicebus':
-                                document.getElementById('azure_use_connection_string').checked = true;
-                                document.getElementById('azure_use_aad_auth').checked = false;
-                                document.getElementById('azure_connection_string_params').style.display = 'block';
-                                document.getElementById('azure_aad_params').style.display = 'none';
-                                document.getElementById('azure_max_retries').value = '3';
-                                document.getElementById('azure_retry_delay').value = '1000';
-                                document.getElementById('azure_max_retry_delay').value = '30000';
-                                document.getElementById('azure_retry_mode').value = 'exponential';
-                                break;
-
-                            case 'awssqs':
-                                document.getElementById('aws_region').value = 'us-east-1';
-                                document.getElementById('aws_use_profile_credentials').checked = false;
-                                document.getElementById('aws_profile_params').style.display = 'none';
-                                document.getElementById('aws_credentials_params').style.display = 'block';
-                                document.getElementById('aws_max_retries').value = '3';
-                                document.getElementById('aws_retry_mode').value = 'standard';
-                                break;
                         }
                     }
 
@@ -1361,36 +1255,87 @@ export class ConnectionProfileWebview {
                         document.getElementById('kafka_sasl_params').style.display = useSasl ? 'block' : 'none';
                     });
 
-                    // Handle Azure Service Bus connection string checkbox
-                    document.getElementById('azure_use_connection_string').addEventListener('change', (event) => {
-                        const useConnectionString = event.target.checked;
-                        document.getElementById('azure_connection_string_params').style.display = useConnectionString ? 'block' : 'none';
+                    const value = id => document.getElementById(id).value.trim();
+                    const names = id => {
+                        const list = value(id).split(',').map(name => name.trim()).filter(Boolean);
+                        return list.length > 0 ? list : undefined;
+                    };
+                    const refuse = message => { vscode.postMessage({ command: 'error', message }); return undefined; };
 
-                        // If using connection string, disable AAD auth
-                        if (useConnectionString) {
-                            document.getElementById('azure_use_aad_auth').checked = false;
-                            document.getElementById('azure_aad_params').style.display = 'none';
+                    // Shows only the fields the chosen sign-in needs
+                    for (const [selectId, sectionId] of [['azure_auth', 'azureservicebusParams'], ['aws_auth', 'awssqsParams']]) {
+                        const select = document.getElementById(selectId);
+                        const update = () => document.querySelectorAll('#' + sectionId + ' [data-auth]').forEach(field => {
+                            field.style.display = field.dataset.auth.split(' ').includes(select.value) ? '' : 'none';
+                        });
+                        select.addEventListener('change', update);
+                        update();
+                    }
+
+                    // Secrets left empty keep the saved ones, so they are only required for a new profile
+                    function readAzure() {
+                        const authMethod = value('azure_auth');
+                        const params = {
+                            authMethod,
+                            entityPath: value('azure_entity_path') || undefined,
+                            knownQueues: names('azure_known_queues'),
+                            knownSubscriptions: names('azure_known_subscriptions'),
+                            retryOptions: {
+                                maxRetries: parseInt(value('azure_max_retries'), 10),
+                                retryDelayInMs: parseInt(value('azure_retry_delay'), 10),
+                                maxRetryDelayInMs: parseInt(value('azure_max_retry_delay'), 10),
+                                mode: value('azure_retry_mode')
+                            }
+                        };
+                        if ((params.knownSubscriptions || []).some(name => name.split('/').length !== 2)) {
+                            return refuse('Write each subscription as topic/subscription');
                         }
-                    });
-
-                    // Handle Azure Service Bus AAD auth checkbox
-                    document.getElementById('azure_use_aad_auth').addEventListener('change', (event) => {
-                        const useAadAuth = event.target.checked;
-                        document.getElementById('azure_aad_params').style.display = useAadAuth ? 'block' : 'none';
-
-                        // If using AAD auth, disable connection string
-                        if (useAadAuth) {
-                            document.getElementById('azure_use_connection_string').checked = false;
-                            document.getElementById('azure_connection_string_params').style.display = 'none';
+                        if (authMethod === 'connectionString') {
+                            params.connectionString = value('azure_connection_string');
+                            return params.connectionString || isEditing ? params : refuse('Enter the connection string');
                         }
-                    });
+                        params.fullyQualifiedNamespace = value('azure_namespace');
+                        if (!params.fullyQualifiedNamespace) {
+                            return refuse('Enter the namespace');
+                        }
+                        const tenantId = value('azure_tenant_id');
+                        if (authMethod === 'vscode') {
+                            params.tenantId = tenantId || undefined;
+                            return params;
+                        }
+                        const clientId = value('azure_client_id');
+                        const clientSecret = value('azure_client_secret');
+                        params.credential = { tenantId, clientId, clientSecret };
+                        return tenantId && clientId && (clientSecret || isEditing) ? params
+                            : refuse('Enter the tenant ID, client ID and client secret');
+                    }
 
-                    // Handle AWS SQS profile credentials checkbox
-                    document.getElementById('aws_use_profile_credentials').addEventListener('change', (event) => {
-                        const useProfileCredentials = event.target.checked;
-                        document.getElementById('aws_profile_params').style.display = useProfileCredentials ? 'block' : 'none';
-                        document.getElementById('aws_credentials_params').style.display = useProfileCredentials ? 'none' : 'block';
-                    });
+                    function readAws() {
+                        const authMethod = value('aws_auth');
+                        const params = {
+                            authMethod,
+                            region: value('aws_region'),
+                            endpoint: value('aws_endpoint') || undefined,
+                            queueUrlPrefix: value('aws_queue_url_prefix') || undefined,
+                            knownQueues: names('aws_known_queues'),
+                            maxRetries: parseInt(value('aws_max_retries'), 10),
+                            retryMode: value('aws_retry_mode')
+                        };
+                        if (!params.region) {
+                            return refuse('Enter the region');
+                        }
+                        if (authMethod === 'profile') {
+                            params.profile = value('aws_profile') || 'default';
+                        } else if (authMethod === 'keys') {
+                            const accessKeyId = value('aws_access_key_id');
+                            const secretAccessKey = value('aws_secret_access_key');
+                            params.credentials = { accessKeyId, secretAccessKey, sessionToken: value('aws_session_token') || undefined };
+                            if (!accessKeyId || (!secretAccessKey && !isEditing)) {
+                                return refuse('Enter the access key ID and secret access key');
+                            }
+                        }
+                        return params;
+                    }
 
                     // Handle Known Queues validation button
                     document.getElementById('validateKnownQueues').addEventListener('click', () => {
@@ -1465,14 +1410,32 @@ export class ConnectionProfileWebview {
         </html>`;
     }
 
+    /** The form does not show TLS certificate options, so an edit must keep them. */
+    private complete(profile: ConnectionProfile): ConnectionProfile {
+        const saved = this.editingProfile;
+        if (saved?.providerType === profile.providerType && saved.connectionParams.tlsOptions) {
+            profile = {
+                ...profile,
+                connectionParams: { tlsOptions: saved.connectionParams.tlsOptions, ...profile.connectionParams }
+            };
+        }
+        // An empty RabbitMQ management URL means the default for the host. Migration
+        // would fill in the old http:// address instead
+        return profile.providerType === 'rabbitmq' ? profile : migrateProfile(profile);
+    }
+
     /**
      * Save a connection profile
      */
     private async saveProfile(profile: ConnectionProfile): Promise<void> {
         try {
-            await this.connectionManager.saveConnectionProfile(profile);
+            await this.connectionManager.saveConnectionProfile(this.complete(profile));
 
-            vscode.window.showInformationMessage(`Connection profile "${profile.name}" saved`);
+            if (sendsLoginInPlainText(profile)) {
+                vscode.window.showWarningMessage(`"${profile.name}" is saved, but its management login is sent over plain HTTP. Use an https:// URL if your broker supports it.`);
+            } else {
+                vscode.window.showInformationMessage(`Connection profile "${profile.name}" saved`);
+            }
 
             // Refresh the tree view
             vscode.commands.executeCommand('mqexplorer.refreshTreeView');
@@ -1489,53 +1452,17 @@ export class ConnectionProfileWebview {
      */
     private async testConnection(profile: ConnectionProfile): Promise<void> {
         try {
-            // Create a temporary provider based on the profile type
-            let provider;
-
-            switch (profile.providerType) {
-                case 'ibmmq':
-                    const { IBMMQProviderWrapper } = require('../providers/IBMMQProviderWrapper');
-                    provider = new IBMMQProviderWrapper();
-                    break;
-
-                case 'rabbitmq':
-                    const { RabbitMQProvider } = require('../providers/RabbitMQProvider');
-                    provider = new RabbitMQProvider();
-                    break;
-
-                case 'kafka':
-                    const { KafkaProvider } = require('../providers/KafkaProvider');
-                    provider = new KafkaProvider();
-                    break;
-
-                case 'activemq':
-                    const { ActiveMQProvider } = require('../providers/ActiveMQProvider');
-                    provider = new ActiveMQProvider();
-                    break;
-
-                case 'azureservicebus':
-                    const { AzureServiceBusProvider } = require('../providers/AzureServiceBusProvider');
-                    provider = new AzureServiceBusProvider();
-                    break;
-
-                case 'awssqs':
-                    const { AWSSQSProvider } = require('../providers/AWSSQSProvider');
-                    provider = new AWSSQSProvider();
-                    break;
-
-                default:
-                    throw new Error(`Unsupported provider type: ${profile.providerType}`);
-            }
-
-            // Connect
-            await provider.connect(profile.connectionParams);
+            const provider = createProvider(profile.providerType);
+            // Fields left empty use the saved secrets
+            const { connectionParams } = await this.connectionManager.withSecrets(this.complete(profile));
+            await provider.connect(connectionParams);
 
             // Disconnect
             await provider.disconnect();
 
             vscode.window.showInformationMessage(`Connection test successful for "${profile.name}"`);
         } catch (error) {
-            vscode.window.showErrorMessage(`Connection test failed: ${(error as Error).message}`);
+            await showConnectError(error);
         }
     }
 }

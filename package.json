@@ -1,7 +1,7 @@
 {
   "name": "mqexplorer",
   "displayName": "MQ Explorer",
-  "description": "A VS Code extension for browsing and managing message queues across multiple providers",
+  "description": "Find and fix stuck messages in RabbitMQ, Azure Service Bus, AWS SQS, IBM MQ, Kafka and ActiveMQ. Dead letters, resend, live counts, and read-only production.",
   "version": "0.5.19",
   "publisher": "praxai",
   "icon": "resources/icon.png",
@@ -13,33 +13,20 @@
     "vscode": "^1.100.0"
   },
   "categories": [
-    "Programming Languages",
-    "Machine Learning",
-    "Education",
+    "Testing",
     "Other"
   ],
   "keywords": [
-    "Message Queues",
-    "Developer Tools",
-    "Messaging",
-    "IBM MQ",
-    "RabbitMQ",
-    "Kafka",
-    "ActiveMQ",
-    "Azure Service Bus",
-    "AWS SQS",
-    "Message Queue Management",
-    "Message Queue Browser",
-    "Message Queue Administration",
-    "Message Queue Explorer",
-    "Message Queue Monitoring",
-    "Message Queue Testing",
-    "Message Queue Debugging",
-    "Message Queue Troubleshooting",
-    "Message Queue Optimization",
-    "Message Queue Security",
-    "Education",
-    "Developer Tools"
+    "rabbitmq",
+    "azure service bus",
+    "aws sqs",
+    "ibm mq",
+    "kafka",
+    "activemq",
+    "dead letter queue",
+    "dlq",
+    "message queue",
+    "queue explorer"
   ],
   "activationEvents": [],
   "main": "./dist/extension.js",
@@ -47,182 +34,316 @@
     "commands": [
       {
         "command": "mqexplorer.addConnectionProfile",
-        "title": "MQExplorer: Add Connection Profile",
+        "title": "Add Connection Profile",
         "icon": "$(add)",
         "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.helloWorld",
-        "title": "Hello World"
+        "title": "Hello World",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.testBrowseMessages",
-        "title": "MQExplorer: Test Browse Messages"
+        "title": "Test Browse Messages",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.testMQFunctionality",
-        "title": "MQExplorer: Test MQ Functionality"
+        "title": "Test MQ Functionality",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.testMQOperations",
-        "title": "MQExplorer: Test MQ Operations (Put/Delete)"
+        "title": "Test MQ Operations (Put/Delete)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.testQueueDepth",
-        "title": "MQExplorer: Test Queue Depth Display"
+        "title": "Test Queue Depth Display",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.testRabbitMQOperations",
-        "title": "MQExplorer: Test RabbitMQ Operations"
+        "title": "Test RabbitMQ Operations",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.testKafkaOperations",
-        "title": "MQExplorer: Test Kafka Operations"
+        "title": "Test Kafka Operations",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.testActiveMQOperations",
-        "title": "MQExplorer: Test ActiveMQ Operations"
+        "title": "Test ActiveMQ Operations",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.testAzureServiceBusOperations",
-        "title": "MQExplorer: Test Azure Service Bus Operations"
+        "title": "Test Azure Service Bus Operations",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.testAWSSQSOperations",
-        "title": "MQExplorer: Test AWS SQS Operations"
+        "title": "Test AWS SQS Operations",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.testPutMessage",
-        "title": "MQExplorer: Test Put Message Functionality"
+        "title": "Test Put Message Functionality",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.editConnectionProfile",
         "title": "Edit Connection Profile",
-        "icon": "$(edit)"
+        "icon": "$(edit)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.deleteConnectionProfile",
         "title": "Delete Connection Profile",
-        "icon": "$(trash)"
+        "icon": "$(trash)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.connect",
         "title": "Connect",
-        "icon": "$(plug)"
+        "icon": "$(plug)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.disconnect",
         "title": "Disconnect",
-        "icon": "$(debug-disconnect)"
+        "icon": "$(debug-disconnect)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.refreshQueues",
         "title": "Refresh Queues",
-        "icon": "$(refresh)"
+        "icon": "$(refresh)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.refreshTopics",
         "title": "Refresh Topics",
-        "icon": "$(refresh)"
+        "icon": "$(refresh)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.refreshChannels",
         "title": "Refresh Channels",
-        "icon": "$(refresh)"
+        "icon": "$(refresh)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.browseMessages",
         "title": "Browse Messages",
-        "icon": "$(eye)"
+        "icon": "$(eye)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.browseSubscriptionMessages",
         "title": "Browse Subscription Messages",
-        "icon": "$(eye)"
+        "icon": "$(eye)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.putMessage",
-        "title": "Put Message",
-        "icon": "$(arrow-up)"
+        "title": "Send Message",
+        "icon": "$(arrow-up)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.publishMessage",
         "title": "Publish Message",
-        "icon": "$(arrow-up)"
+        "icon": "$(arrow-up)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.clearQueue",
         "title": "Clear Queue",
-        "icon": "$(clear-all)"
+        "icon": "$(clear-all)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.viewQueueProperties",
         "title": "View Queue Properties",
-        "icon": "$(info)"
+        "icon": "$(info)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.viewTopicProperties",
         "title": "View Topic Properties",
-        "icon": "$(info)"
+        "icon": "$(info)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.viewChannelProperties",
         "title": "View Channel Properties",
-        "icon": "$(info)"
+        "icon": "$(info)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.startChannel",
         "title": "Start Channel",
-        "icon": "$(play)"
+        "icon": "$(play)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.stopChannel",
         "title": "Stop Channel",
-        "icon": "$(stop)"
+        "icon": "$(stop)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.refreshTreeView",
         "title": "Refresh",
-        "icon": "$(refresh)"
+        "icon": "$(refresh)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.searchFilter",
         "title": "Search/Filter",
-        "icon": "$(search)"
+        "icon": "$(search)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.clearFilter",
         "title": "Clear Filter",
-        "icon": "$(clear-all)"
+        "icon": "$(clear-all)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.openCommandPalette",
-        "title": "MQExplorer: Open Command Palette"
+        "title": "Open Command Palette",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.exportConnectionProfiles",
-        "title": "MQExplorer: Export Connection Profiles",
-        "icon": "$(export)"
+        "title": "Export Connection Profiles",
+        "icon": "$(export)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.importConnectionProfiles",
-        "title": "MQExplorer: Import Connection Profiles",
-        "icon": "$(import)"
+        "title": "Import Connection Profiles",
+        "icon": "$(import)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.debugBrowseTest",
-        "title": "MQExplorer: Debug Browse Test",
-        "icon": "$(debug)"
+        "title": "Debug Browse Test",
+        "icon": "$(debug)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.testPutAndBrowse",
-        "title": "MQExplorer: Test Put and Browse",
-        "icon": "$(beaker)"
+        "title": "Test Put and Browse",
+        "icon": "$(beaker)",
+        "category": "MQExplorer"
       },
       {
         "command": "mqexplorer.testRealIBMMQ",
-        "title": "MQExplorer: Test Real IBM MQ",
-        "icon": "$(beaker)"
+        "title": "Test Real IBM MQ",
+        "icon": "$(beaker)",
+        "category": "MQExplorer"
+      },
+      {
+        "command": "mqexplorer.unlockProfile",
+        "title": "Unlock for Changes",
+        "icon": "$(unlock)",
+        "category": "MQExplorer"
+      },
+      {
+        "command": "mqexplorer.lockProfile",
+        "title": "Lock",
+        "icon": "$(lock)",
+        "category": "MQExplorer"
+      },
+      {
+        "command": "mqexplorer.toggleLock",
+        "title": "Lock or Unlock",
+        "category": "MQExplorer"
+      },
+      {
+        "command": "mqexplorer.setEnvironment",
+        "title": "Set Environment",
+        "icon": "$(tag)",
+        "category": "MQExplorer"
+      },
+      {
+        "command": "mqexplorer.tagProfiles",
+        "title": "Choose Environments for All Connections",
+        "category": "MQExplorer"
+      },
+      {
+        "command": "mqexplorer.showAuditLog",
+        "title": "Show Audit Log",
+        "category": "MQExplorer"
+      },
+      {
+        "command": "mqexplorer.exportAuditLog",
+        "title": "Export Audit Log",
+        "category": "MQExplorer"
+      },
+      {
+        "command": "mqexplorer.clearAuditLog",
+        "title": "Clear Audit Log",
+        "category": "MQExplorer"
+      },
+      {
+        "command": "mqexplorer.browseDeadLetters",
+        "title": "Browse Dead Letters",
+        "icon": "$(eye)",
+        "category": "MQExplorer"
+      },
+      {
+        "command": "mqexplorer.redriveAll",
+        "title": "Redrive All to Source Queues",
+        "icon": "$(debug-step-back)",
+        "category": "MQExplorer"
+      },
+      {
+        "command": "mqexplorer.browseTransmissionQueue",
+        "title": "Browse Transmission Queue",
+        "icon": "$(eye)",
+        "category": "MQExplorer"
+      },
+      {
+        "command": "mqexplorer.openTargetQueue",
+        "title": "Open Target Queue",
+        "icon": "$(go-to-file)",
+        "category": "MQExplorer"
+      },
+      {
+        "command": "mqexplorer.sendFromTemplate",
+        "title": "Send from Template",
+        "icon": "$(file-code)",
+        "category": "MQExplorer"
+      },
+      {
+        "command": "mqexplorer.pinQueue",
+        "title": "Pin to Watch",
+        "icon": "$(pin)",
+        "category": "MQExplorer"
+      },
+      {
+        "command": "mqexplorer.unpinQueue",
+        "title": "Unpin",
+        "icon": "$(close)",
+        "category": "MQExplorer"
+      },
+      {
+        "command": "mqexplorer.browsePinned",
+        "title": "Browse Messages",
+        "icon": "$(eye)",
+        "category": "MQExplorer"
+      },
+      {
+        "command": "mqexplorer.setThresholds",
+        "title": "Set Alert Thresholds",
+        "icon": "$(bell)",
+        "category": "MQExplorer"
       }
     ],
     "viewsContainers": {
@@ -239,8 +360,12 @@
         {
           "id": "mqexplorer",
           "name": "Connections",
-          "description": "Manage your messaging connections",
           "icon": "$(database)"
+        },
+        {
+          "id": "mqexplorer.watch",
+          "name": "Watch",
+          "icon": "$(pinned)"
         }
       ]
     },
@@ -285,17 +410,17 @@
         },
         {
           "command": "mqexplorer.disconnect",
-          "when": "view == mqexplorer && viewItem == connectedProfile",
+          "when": "view == mqexplorer && viewItem =~ /^connectedProfile/",
           "group": "inline"
         },
         {
           "command": "mqexplorer.editConnectionProfile",
-          "when": "view == mqexplorer && (viewItem == connectedProfile || viewItem == disconnectedProfile)",
+          "when": "view == mqexplorer && viewItem =~ /^(connected|disconnected)Profile/",
           "group": "1_modification"
         },
         {
           "command": "mqexplorer.deleteConnectionProfile",
-          "when": "view == mqexplorer && (viewItem == connectedProfile || viewItem == disconnectedProfile)",
+          "when": "view == mqexplorer && viewItem =~ /^(connected|disconnected)Profile/",
           "group": "1_modification"
         },
         {
@@ -314,41 +439,6 @@
           "group": "inline"
         },
         {
-          "command": "mqexplorer.browseMessages",
-          "when": "view == mqexplorer && viewItem == queue",
-          "group": "inline"
-        },
-        {
-          "command": "mqexplorer.putMessage",
-          "when": "view == mqexplorer && viewItem == queue",
-          "group": "inline"
-        },
-        {
-          "command": "mqexplorer.publishMessage",
-          "when": "view == mqexplorer && viewItem == topic",
-          "group": "inline"
-        },
-        {
-          "command": "mqexplorer.browseSubscriptionMessages",
-          "when": "view == mqexplorer && viewItem == subscription",
-          "group": "inline"
-        },
-        {
-          "command": "mqexplorer.clearQueue",
-          "when": "view == mqexplorer && viewItem == queue",
-          "group": "1_modification"
-        },
-        {
-          "command": "mqexplorer.viewQueueProperties",
-          "when": "view == mqexplorer && viewItem == queue",
-          "group": "1_modification"
-        },
-        {
-          "command": "mqexplorer.viewTopicProperties",
-          "when": "view == mqexplorer && viewItem == topic",
-          "group": "1_modification"
-        },
-        {
           "command": "mqexplorer.viewChannelProperties",
           "when": "view == mqexplorer && viewItem == channel",
           "group": "1_modification"
@@ -362,51 +452,401 @@
           "command": "mqexplorer.stopChannel",
           "when": "view == mqexplorer && viewItem == runningChannel",
           "group": "inline"
+        },
+        {
+          "command": "mqexplorer.unlockProfile",
+          "when": "view == mqexplorer && viewItem == connectedProfile.locked",
+          "group": "inline"
+        },
+        {
+          "command": "mqexplorer.lockProfile",
+          "when": "view == mqexplorer && viewItem == connectedProfile.unlocked",
+          "group": "inline"
+        },
+        {
+          "command": "mqexplorer.setEnvironment",
+          "when": "view == mqexplorer && viewItem =~ /^(connected|disconnected)Profile/",
+          "group": "1_modification"
+        },
+        {
+          "command": "mqexplorer.browseMessages",
+          "when": "view == mqexplorer && viewItem =~ /^queue\\b.*;browse/",
+          "group": "inline@1"
+        },
+        {
+          "command": "mqexplorer.putMessage",
+          "when": "view == mqexplorer && viewItem =~ /^queue\\b.*;put/",
+          "group": "inline@2"
+        },
+        {
+          "command": "mqexplorer.browseSubscriptionMessages",
+          "when": "view == mqexplorer && viewItem =~ /^subscription\\b.*;browse/",
+          "group": "inline@1"
+        },
+        {
+          "command": "mqexplorer.browseDeadLetters",
+          "when": "view == mqexplorer && viewItem =~ /^deadLetters\\b.*;browse/",
+          "group": "inline@1"
+        },
+        {
+          "command": "mqexplorer.publishMessage",
+          "when": "view == mqexplorer && viewItem =~ /^topic$/",
+          "group": "inline@1"
+        },
+        {
+          "command": "mqexplorer.openTargetQueue",
+          "when": "view == mqexplorer && viewItem =~ /^queue\\b.*;target/",
+          "group": "inline@3"
+        },
+        {
+          "command": "mqexplorer.browseMessages",
+          "when": "view == mqexplorer && viewItem =~ /^queue\\b.*;browse/",
+          "group": "2_messages@1"
+        },
+        {
+          "command": "mqexplorer.putMessage",
+          "when": "view == mqexplorer && viewItem =~ /^queue\\b.*;put/",
+          "group": "2_messages@2"
+        },
+        {
+          "command": "mqexplorer.browseSubscriptionMessages",
+          "when": "view == mqexplorer && viewItem =~ /^subscription\\b.*;browse/",
+          "group": "2_messages@1"
+        },
+        {
+          "command": "mqexplorer.browseDeadLetters",
+          "when": "view == mqexplorer && viewItem =~ /^deadLetters\\b.*;browse/",
+          "group": "2_messages@1"
+        },
+        {
+          "command": "mqexplorer.publishMessage",
+          "when": "view == mqexplorer && viewItem =~ /^topic$/",
+          "group": "2_messages@1"
+        },
+        {
+          "command": "mqexplorer.openTargetQueue",
+          "when": "view == mqexplorer && viewItem =~ /^queue\\b.*;target/",
+          "group": "2_messages@3"
+        },
+        {
+          "command": "mqexplorer.browseTransmissionQueue",
+          "when": "view == mqexplorer && viewItem =~ /^queue\\b.*;xmit/",
+          "group": "2_messages@3"
+        },
+        {
+          "command": "mqexplorer.sendFromTemplate",
+          "when": "view == mqexplorer && viewItem =~ /^(queue\\b.*;put|topic$)/",
+          "group": "2_messages@4"
+        },
+        {
+          "command": "mqexplorer.redriveAll",
+          "when": "view == mqexplorer && viewItem =~ /;redrive/",
+          "group": "2_messages@5"
+        },
+        {
+          "command": "mqexplorer.pinQueue",
+          "when": "view == mqexplorer && viewItem =~ /;pin/",
+          "group": "3_watch"
+        },
+        {
+          "command": "mqexplorer.clearQueue",
+          "when": "view == mqexplorer && viewItem =~ /^queue\\b.*;clear/",
+          "group": "4_clear"
+        },
+        {
+          "command": "mqexplorer.viewQueueProperties",
+          "when": "view == mqexplorer && viewItem =~ /^queue\\b/",
+          "group": "5_properties"
+        },
+        {
+          "command": "mqexplorer.viewTopicProperties",
+          "when": "view == mqexplorer && viewItem =~ /^topic$/",
+          "group": "5_properties"
+        },
+        {
+          "command": "mqexplorer.browsePinned",
+          "when": "view == mqexplorer.watch && viewItem == pin",
+          "group": "1_messages"
+        },
+        {
+          "command": "mqexplorer.setThresholds",
+          "when": "view == mqexplorer.watch && viewItem == pin",
+          "group": "2_watch"
+        },
+        {
+          "command": "mqexplorer.unpinQueue",
+          "when": "view == mqexplorer.watch && viewItem == pin",
+          "group": "inline"
+        },
+        {
+          "command": "mqexplorer.unpinQueue",
+          "when": "view == mqexplorer.watch && viewItem == pin",
+          "group": "2_watch"
         }
       ],
       "commandPalette": [
         {
-          "command": "mqexplorer.addConnectionProfile",
-          "title": "MQExplorer: Add Connection Profile"
+          "command": "mqexplorer.editConnectionProfile",
+          "when": "false"
         },
         {
-          "command": "mqexplorer.searchFilter",
-          "title": "MQExplorer: Search/Filter"
+          "command": "mqexplorer.deleteConnectionProfile",
+          "when": "false"
         },
         {
-          "command": "mqexplorer.clearFilter",
-          "title": "MQExplorer: Clear Filter"
+          "command": "mqexplorer.connect",
+          "when": "false"
         },
         {
-          "command": "mqexplorer.refreshTreeView",
-          "title": "MQExplorer: Refresh"
+          "command": "mqexplorer.disconnect",
+          "when": "false"
         },
         {
-          "command": "mqexplorer.exportConnectionProfiles",
-          "title": "MQExplorer: Export Connection Profiles"
+          "command": "mqexplorer.refreshQueues",
+          "when": "false"
         },
         {
-          "command": "mqexplorer.importConnectionProfiles",
-          "title": "MQExplorer: Import Connection Profiles"
+          "command": "mqexplorer.refreshTopics",
+          "when": "false"
         },
         {
-          "command": "mqexplorer.openCommandPalette",
-          "title": "MQExplorer: Open Command Palette"
+          "command": "mqexplorer.refreshChannels",
+          "when": "false"
+        },
+        {
+          "command": "mqexplorer.browseMessages",
+          "when": "false"
+        },
+        {
+          "command": "mqexplorer.browseSubscriptionMessages",
+          "when": "false"
+        },
+        {
+          "command": "mqexplorer.putMessage",
+          "when": "false"
+        },
+        {
+          "command": "mqexplorer.publishMessage",
+          "when": "false"
+        },
+        {
+          "command": "mqexplorer.clearQueue",
+          "when": "false"
+        },
+        {
+          "command": "mqexplorer.viewQueueProperties",
+          "when": "false"
+        },
+        {
+          "command": "mqexplorer.viewTopicProperties",
+          "when": "false"
+        },
+        {
+          "command": "mqexplorer.viewChannelProperties",
+          "when": "false"
+        },
+        {
+          "command": "mqexplorer.startChannel",
+          "when": "false"
+        },
+        {
+          "command": "mqexplorer.stopChannel",
+          "when": "false"
+        },
+        {
+          "command": "mqexplorer.toggleLock",
+          "when": "false"
+        },
+        {
+          "command": "mqexplorer.helloWorld",
+          "when": "config.mqexplorer.developer.showTestCommands"
+        },
+        {
+          "command": "mqexplorer.testBrowseMessages",
+          "when": "config.mqexplorer.developer.showTestCommands"
+        },
+        {
+          "command": "mqexplorer.testMQFunctionality",
+          "when": "config.mqexplorer.developer.showTestCommands"
+        },
+        {
+          "command": "mqexplorer.testMQOperations",
+          "when": "config.mqexplorer.developer.showTestCommands"
+        },
+        {
+          "command": "mqexplorer.testQueueDepth",
+          "when": "config.mqexplorer.developer.showTestCommands"
+        },
+        {
+          "command": "mqexplorer.testRabbitMQOperations",
+          "when": "config.mqexplorer.developer.showTestCommands"
+        },
+        {
+          "command": "mqexplorer.testKafkaOperations",
+          "when": "config.mqexplorer.developer.showTestCommands"
+        },
+        {
+          "command": "mqexplorer.testActiveMQOperations",
+          "when": "config.mqexplorer.developer.showTestCommands"
+        },
+        {
+          "command": "mqexplorer.testAzureServiceBusOperations",
+          "when": "config.mqexplorer.developer.showTestCommands"
+        },
+        {
+          "command": "mqexplorer.testAWSSQSOperations",
+          "when": "config.mqexplorer.developer.showTestCommands"
+        },
+        {
+          "command": "mqexplorer.testPutMessage",
+          "when": "config.mqexplorer.developer.showTestCommands"
         },
         {
           "command": "mqexplorer.debugBrowseTest",
-          "title": "MQExplorer: Debug Browse Test"
+          "when": "config.mqexplorer.developer.showTestCommands"
         },
         {
           "command": "mqexplorer.testPutAndBrowse",
-          "title": "MQExplorer: Test Put and Browse"
+          "when": "config.mqexplorer.developer.showTestCommands"
         },
         {
           "command": "mqexplorer.testRealIBMMQ",
-          "title": "MQExplorer: Test Real IBM MQ"
+          "when": "config.mqexplorer.developer.showTestCommands"
+        },
+        {
+          "command": "mqexplorer.browseDeadLetters",
+          "when": "false"
+        },
+        {
+          "command": "mqexplorer.redriveAll",
+          "when": "false"
+        },
+        {
+          "command": "mqexplorer.browseTransmissionQueue",
+          "when": "false"
+        },
+        {
+          "command": "mqexplorer.openTargetQueue",
+          "when": "false"
+        },
+        {
+          "command": "mqexplorer.sendFromTemplate",
+          "when": "false"
+        },
+        {
+          "command": "mqexplorer.pinQueue",
+          "when": "false"
+        },
+        {
+          "command": "mqexplorer.unpinQueue",
+          "when": "false"
+        },
+        {
+          "command": "mqexplorer.browsePinned",
+          "when": "false"
+        },
+        {
+          "command": "mqexplorer.setThresholds",
+          "when": "false"
         }
       ]
-    }
+    },
+    "configuration": {
+      "title": "MQ Explorer",
+      "properties": {
+        "mqexplorer.safety.unlockMinutes": {
+          "type": "number",
+          "default": 15,
+          "minimum": 1,
+          "description": "How many minutes a read-only profile stays unlocked."
+        },
+        "mqexplorer.safety.prodReadOnlyByDefault": {
+          "type": "boolean",
+          "default": true,
+          "description": "Make a profile read-only when you mark it as prod."
+        },
+        "mqexplorer.browse.maxMessages": {
+          "type": "number",
+          "default": 100,
+          "minimum": 1,
+          "description": "Messages loaded per page."
+        },
+        "mqexplorer.messageSizeLimit": {
+          "type": "number",
+          "default": 1048576,
+          "minimum": 1024,
+          "description": "Bodies larger than this many bytes load only when you ask for them."
+        },
+        "mqexplorer.defaultMessageFormat": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "text",
+            "json",
+            "xml",
+            "hex"
+          ],
+          "default": "auto",
+          "description": "Tab opened first for a message body. Auto picks JSON or XML if the body is valid."
+        },
+        "mqexplorer.connectionTimeout": {
+          "type": "number",
+          "default": 30,
+          "minimum": 1,
+          "description": "Seconds to wait for a connection."
+        },
+        "mqexplorer.showStatusBarItem": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the lock state of read-only connections in the status bar."
+        },
+        "mqexplorer.developer.showTestCommands": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show the test commands used to develop MQ Explorer. They need local brokers."
+        },
+        "mqexplorer.deadLetters.removeOriginalAfterResend": {
+          "type": "boolean",
+          "default": false,
+          "description": "Remove a dead letter after its copy was sent and confirmed. When off, the original stays, and resending twice sends twice."
+        },
+        "mqexplorer.sqs.browseVisibilitySeconds": {
+          "type": "number",
+          "default": 5,
+          "minimum": 1,
+          "description": "How long SQS may hide messages while a page loads. They are released as soon as it has loaded."
+        },
+        "mqexplorer.watch.intervalSeconds": {
+          "type": "number",
+          "default": 10,
+          "minimum": 5,
+          "description": "How often the counts of pinned queues are read."
+        },
+        "mqexplorer.watch.defaultBacklogThreshold": {
+          "type": "number",
+          "default": 1000,
+          "minimum": 1,
+          "description": "Alert when a pinned queue holds this many messages, unless the pin has its own threshold."
+        },
+        "mqexplorer.watch.defaultDeadLetterThreshold": {
+          "type": "number",
+          "default": 1,
+          "minimum": 1,
+          "description": "Alert when a pinned queue has this many dead letters, unless the pin has its own threshold."
+        },
+        "mqexplorer.templates.folder": {
+          "type": "string",
+          "default": ".mqexplorer/messages",
+          "description": "Workspace folder with message templates for \"Send from Template\"."
+        }
+      }
+    },
+    "viewsWelcome": [
+      {
+        "view": "mqexplorer.watch",
+        "contents": "Pin a queue to watch its message count here.\nRight-click a queue in Connections and choose \"Pin to Watch\"."
+      }
+    ]
   },
   "scripts": {
     "vscode:prepublish": "npm run check:ibmmq && npm run package",
@@ -417,10 +857,13 @@
     "compile-tests": "tsc -p ./",
     "watch-tests": "tsc -p ./ -w",
     "pretest": "npm run compile-tests && npm run lint",
-    "lint": "eslint src",
+    "lint": "eslint src media",
     "test": "vscode-test",
     "test:unit": "tsc -p ./ && node --test out/test/unit/*.unit.js",
-    "test:brokers": "tsc -p ./ && node --test out/test/brokers/*.broker.js"
+    "test:brokers": "tsc -p ./ && npm run test:brokers:others && npm run test:brokers:servicebus",
+    "test:brokers:others": "node --test \"out/test/brokers/{rabbitmq*,ibmmq*,sqs,kafka,activemq,*Rabbit,*Sqs}.broker.js\"",
+    "test:brokers:servicebus": "node --test --test-concurrency=1 \"out/test/brokers/{servicebus*,*ServiceBus}.broker.js\"",
+    "test:app": "tsc -p ./ && npm run compile && cross-env MQX_BROKERS=1 vscode-test"
   },
   "devDependencies": {
     "@opentelemetry/api": "^1.9.0",
@@ -437,6 +880,7 @@
     "cross-env": "^7.0.3",
     "crypto-browserify": "^3.12.1",
     "eslint": "^9.27.0",
+    "jsdom": "^26.1.0",
     "os-browserify": "^0.3.0",
     "path-browserify": "^1.0.1",
     "process": "^0.11.10",
@@ -449,6 +893,7 @@
   },
   "dependencies": {
     "@aws-sdk/client-sqs": "^3.816.0",
+    "@aws-sdk/credential-provider-node": "^3.816.0",
     "@azure/identity": "^4.10.0",
     "@azure/service-bus": "^7.9.5",
     "amqplib": "^0.10.8",

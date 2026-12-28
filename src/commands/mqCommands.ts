@@ -1,10 +1,9 @@
 import * as vscode from 'vscode';
 import { ConnectionManager } from '../services/connectionManager';
 import { ConnectionProfileWebview } from '../views/connectionProfileWebview';
-import { MessageBrowserWebview } from '../views/messageBrowserWebview';
-import { MessagePutWebview } from '../views/messagePutWebview';
-import { MQExplorerTreeDataProvider, MQTreeItem, MQTreeItemType } from '../views/mqExplorerTreeDataProvider';
-import { ConnectionProfile } from '../models/connectionProfile';
+import { MQExplorerTreeDataProvider, MQTreeItem } from '../views/mqExplorerTreeDataProvider';
+import { propertiesPage } from '../views/webviewHtml';
+import { showConnectError, showOperationError } from '../views/operationError';
 
 /**
  * Register all MQ Explorer commands
@@ -15,35 +14,24 @@ export function registerCommands(context: vscode.ExtensionContext, treeDataProvi
     // Register commands
 
     // Connection profile commands
-    // Register addConnectionProfile command (also registered in extension.ts as a fallback)
-    try {
-        context.subscriptions.push(
-            vscode.commands.registerCommand('mqexplorer.addConnectionProfile', async () => {
-                // Show a quick pick to select the provider type
-                const providerTypes = [
-                    { label: 'IBM MQ', value: 'ibmmq' },
-                    { label: 'RabbitMQ', value: 'rabbitmq' },
-                    { label: 'Kafka', value: 'kafka' },
-                    { label: 'ActiveMQ', value: 'activemq' },
-                    { label: 'Azure Service Bus', value: 'azureservicebus' },
-                    { label: 'AWS SQS', value: 'awssqs' }
-                ];
+    context.subscriptions.push(
+        vscode.commands.registerCommand('mqexplorer.addConnectionProfile', async () => {
+            const selected = await vscode.window.showQuickPick([
+                { label: 'IBM MQ', value: 'ibmmq' },
+                { label: 'RabbitMQ', value: 'rabbitmq' },
+                { label: 'Azure Service Bus', value: 'azureservicebus' },
+                { label: 'AWS SQS', value: 'awssqs' },
+                { label: 'Kafka', value: 'kafka' },
+                { label: 'ActiveMQ', value: 'activemq' }
+            ], { placeHolder: 'Select provider type' });
 
-                const selectedProvider = await vscode.window.showQuickPick(providerTypes, {
-                    placeHolder: 'Select provider type'
-                });
-
-                if (selectedProvider) {
-                    const webview = new ConnectionProfileWebview(context);
-                    webview.show(undefined, selectedProvider.value);
-                }
-            })
-        );
-        console.log('mqexplorer.addConnectionProfile command registered in mqCommands.ts');
-    } catch (error) {
-        // This might happen if the command was already registered in extension.ts
-        console.log('Note: mqexplorer.addConnectionProfile may have already been registered:', error);
-    }
+            if (selected) {
+                new ConnectionProfileWebview(context).show(undefined, selected.value);
+            }
+        }),
+        vscode.commands.registerCommand('mqexplorer.openCommandPalette', () =>
+            vscode.commands.executeCommand('workbench.action.quickOpen', '>MQExplorer: '))
+    );
 
     context.subscriptions.push(
         vscode.commands.registerCommand('mqexplorer.editConnectionProfile', (item: MQTreeItem) => {
@@ -107,7 +95,7 @@ export function registerCommands(context: vscode.ExtensionContext, treeDataProvi
                 await connectionManager.connect(item.profileId);
                 treeDataProvider.refresh();
             } catch (error) {
-                vscode.window.showErrorMessage(`Connection error: ${(error as Error).message}`);
+                await showConnectError(error);
             }
         })
     );
@@ -136,82 +124,37 @@ export function registerCommands(context: vscode.ExtensionContext, treeDataProvi
     );
 
     context.subscriptions.push(
-        vscode.commands.registerCommand('mqexplorer.browseMessages', (item: MQTreeItem) => {
-            if (!item.profileId || !item.queueName) {
-                vscode.window.showErrorMessage('No queue selected');
-                return;
-            }
-
-            const browser = new MessageBrowserWebview(context);
-            browser.show(item.profileId, item.queueName);
-        })
-    );
-
-    // Browse subscription messages (ASB)
-    context.subscriptions.push(
-        vscode.commands.registerCommand('mqexplorer.browseSubscriptionMessages', (item: MQTreeItem) => {
-            if (!item.profileId || !item.topicName || !item.subscriptionName) {
-                vscode.window.showErrorMessage('No subscription selected');
-                return;
-            }
-
-            const browser = new MessageBrowserWebview(context);
-            browser.showSubscription(item.profileId, item.topicName, item.subscriptionName);
-        })
-    );
-
-    context.subscriptions.push(
-        vscode.commands.registerCommand('mqexplorer.putMessage', (item: MQTreeItem) => {
-            if (!item.profileId || !item.queueName) {
-                vscode.window.showErrorMessage('No queue selected');
-                return;
-            }
-
-            const putWebview = new MessagePutWebview(context);
-            putWebview.show(item.profileId, item.queueName);
-        })
-    );
-
-    context.subscriptions.push(
         vscode.commands.registerCommand('mqexplorer.clearQueue', async (item: MQTreeItem) => {
             if (!item.profileId || !item.queueName) {
                 vscode.window.showErrorMessage('No queue selected');
                 return;
             }
 
-            const result = await vscode.window.showWarningMessage(
-                `Are you sure you want to clear all messages from queue "${item.queueName}"?`,
-                { modal: true },
-                'Clear',
-                'Cancel'
-            );
+            // The safety guard asks for the queue name
+            try {
+                const provider = connectionManager.getProvider(item.profileId);
 
-            if (result === 'Clear') {
-                try {
-                    const provider = connectionManager.getProvider(item.profileId);
-
-                    if (!provider) {
-                        throw new Error('Provider not found');
-                    }
-
-                    await provider.clearQueue(item.queueName);
-
-                    vscode.window.showInformationMessage(`Queue ${item.queueName} cleared`);
-
-                    // Emit queue updated event to trigger UI refresh
-                    connectionManager.emit('queueUpdated', item.queueName);
-
-                    // Refresh tree view immediately
-                    treeDataProvider.refresh();
-
-                    // Schedule additional refreshes to catch eventual consistency delays
-                    // (RabbitMQ Management API and ASB can take several seconds to update)
-                    setTimeout(() => treeDataProvider.refresh(), 1000);
-                    setTimeout(() => treeDataProvider.refresh(), 3000);
-                    setTimeout(() => treeDataProvider.refresh(), 6000);
-                } catch (error) {
-                    vscode.window.showErrorMessage(`Error clearing queue: ${(error as Error).message}`);
+                if (!provider) {
+                    throw new Error('Provider not found');
                 }
+
+                await provider.clearQueue(item.queueName);
+
+                vscode.window.showInformationMessage(`Queue ${item.queueName} cleared`);
+
+                // Emit queue updated event to trigger UI refresh
+                connectionManager.emit('queueUpdated', item.queueName);
+
+                // Refresh tree view immediately
+                treeDataProvider.refresh();
+
+                // Schedule additional refreshes to catch eventual consistency delays
+                // (RabbitMQ Management API and ASB can take several seconds to update)
+                setTimeout(() => treeDataProvider.refresh(), 1000);
+                setTimeout(() => treeDataProvider.refresh(), 3000);
+                setTimeout(() => treeDataProvider.refresh(), 6000);
+            } catch (error) {
+                showOperationError('Error clearing queue', error, item.profileId);
             }
         })
     );
@@ -232,65 +175,9 @@ export function registerCommands(context: vscode.ExtensionContext, treeDataProvi
 
                 const properties = await provider.getQueueProperties(item.queueName);
 
-                // Create a simple webview to display properties
-                const panel = vscode.window.createWebviewPanel(
-                    'mqexplorerQueueProperties',
-                    `Queue Properties: ${item.queueName}`,
-                    vscode.ViewColumn.One,
-                    { enableScripts: true }
-                );
-
-                // Generate HTML for properties
-                let propertiesHtml = '';
-
-                for (const [key, value] of Object.entries(properties)) {
-                    propertiesHtml += `
-                        <tr>
-                            <td>${key}</td>
-                            <td>${value}</td>
-                        </tr>
-                    `;
-                }
-
-                panel.webview.html = `
-                    <!DOCTYPE html>
-                    <html lang="en">
-                    <head>
-                        <meta charset="UTF-8">
-                        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-                        <title>Queue Properties: ${item.queueName}</title>
-                        <style>
-                            body {
-                                font-family: var(--vscode-font-family);
-                                padding: 20px;
-                                color: var(--vscode-foreground);
-                            }
-                            table {
-                                width: 100%;
-                                border-collapse: collapse;
-                            }
-                            th, td {
-                                padding: 8px;
-                                text-align: left;
-                                border-bottom: 1px solid var(--vscode-panel-border);
-                            }
-                            th {
-                                font-weight: bold;
-                            }
-                        </style>
-                    </head>
-                    <body>
-                        <h1>Queue Properties: ${item.queueName}</h1>
-                        <table>
-                            <tr>
-                                <th>Property</th>
-                                <th>Value</th>
-                            </tr>
-                            ${propertiesHtml}
-                        </table>
-                    </body>
-                    </html>
-                `;
+                const title = `Queue Properties: ${item.queueName}`;
+                vscode.window.createWebviewPanel('mqexplorerQueueProperties', title, vscode.ViewColumn.One, { enableScripts: false })
+                    .webview.html = propertiesPage(title, properties);
             } catch (error) {
                 vscode.window.showErrorMessage(`Error getting queue properties: ${(error as Error).message}`);
             }
@@ -325,95 +212,11 @@ export function registerCommands(context: vscode.ExtensionContext, treeDataProvi
 
                 const properties = await provider.getTopicProperties(item.label);
 
-                // Create a simple webview to display properties
-                const panel = vscode.window.createWebviewPanel(
-                    'mqexplorerTopicProperties',
-                    `Topic Properties: ${item.label}`,
-                    vscode.ViewColumn.One,
-                    { enableScripts: true }
-                );
-
-                // Generate HTML for properties
-                let propertiesHtml = '';
-
-                for (const [key, value] of Object.entries(properties)) {
-                    propertiesHtml += `
-                        <tr>
-                            <td>${key}</td>
-                            <td>${value}</td>
-                        </tr>
-                    `;
-                }
-
-                panel.webview.html = `
-                    <!DOCTYPE html>
-                    <html lang="en">
-                    <head>
-                        <meta charset="UTF-8">
-                        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-                        <title>Topic Properties: ${item.label}</title>
-                        <style>
-                            body {
-                                font-family: var(--vscode-font-family);
-                                padding: 20px;
-                                color: var(--vscode-foreground);
-                            }
-                            table {
-                                width: 100%;
-                                border-collapse: collapse;
-                            }
-                            th, td {
-                                padding: 8px;
-                                text-align: left;
-                                border-bottom: 1px solid var(--vscode-panel-border);
-                            }
-                            th {
-                                font-weight: bold;
-                            }
-                        </style>
-                    </head>
-                    <body>
-                        <h1>Topic Properties: ${item.label}</h1>
-                        <table>
-                            <tr>
-                                <th>Property</th>
-                                <th>Value</th>
-                            </tr>
-                            ${propertiesHtml}
-                        </table>
-                    </body>
-                    </html>
-                `;
+                const title = `Topic Properties: ${item.label}`;
+                vscode.window.createWebviewPanel('mqexplorerTopicProperties', title, vscode.ViewColumn.One, { enableScripts: false })
+                    .webview.html = propertiesPage(title, properties);
             } catch (error) {
                 vscode.window.showErrorMessage(`Error getting topic properties: ${(error as Error).message}`);
-            }
-        })
-    );
-
-    context.subscriptions.push(
-        vscode.commands.registerCommand('mqexplorer.publishMessage', async (item: MQTreeItem) => {
-            if (!item.profileId || !item.queueName) {
-                vscode.window.showErrorMessage('No topic selected');
-                return;
-            }
-
-            try {
-                const provider = connectionManager.getProvider(item.profileId);
-
-                if (!provider) {
-                    throw new Error('Provider not found');
-                }
-
-                // Check if the provider supports publishing
-                if (!provider.publishMessage) {
-                    throw new Error('Publishing to topics not supported by this provider');
-                }
-
-                // Use the webview UI for publishing messages with full property support
-                const putWebview = new MessagePutWebview(context);
-                await putWebview.showTopicPublish(item.profileId, item.queueName);
-            } catch (error) {
-                vscode.window.showErrorMessage(`Error publishing message: ${(error as Error).message}`);
             }
         })
     );
@@ -446,65 +249,9 @@ export function registerCommands(context: vscode.ExtensionContext, treeDataProvi
 
                 const properties = await provider.getChannelProperties(item.queueName);
 
-                // Create a simple webview to display properties
-                const panel = vscode.window.createWebviewPanel(
-                    'mqexplorerChannelProperties',
-                    `Channel Properties: ${item.label}`,
-                    vscode.ViewColumn.One,
-                    { enableScripts: true }
-                );
-
-                // Generate HTML for properties
-                let propertiesHtml = '';
-
-                for (const [key, value] of Object.entries(properties)) {
-                    propertiesHtml += `
-                        <tr>
-                            <td>${key}</td>
-                            <td>${value}</td>
-                        </tr>
-                    `;
-                }
-
-                panel.webview.html = `
-                    <!DOCTYPE html>
-                    <html lang="en">
-                    <head>
-                        <meta charset="UTF-8">
-                        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-                        <title>Channel Properties: ${item.label}</title>
-                        <style>
-                            body {
-                                font-family: var(--vscode-font-family);
-                                padding: 20px;
-                                color: var(--vscode-foreground);
-                            }
-                            table {
-                                width: 100%;
-                                border-collapse: collapse;
-                            }
-                            th, td {
-                                padding: 8px;
-                                text-align: left;
-                                border-bottom: 1px solid var(--vscode-panel-border);
-                            }
-                            th {
-                                font-weight: bold;
-                            }
-                        </style>
-                    </head>
-                    <body>
-                        <h1>Channel Properties: ${item.label}</h1>
-                        <table>
-                            <tr>
-                                <th>Property</th>
-                                <th>Value</th>
-                            </tr>
-                            ${propertiesHtml}
-                        </table>
-                    </body>
-                    </html>
-                `;
+                const title = `Channel Properties: ${item.label}`;
+                vscode.window.createWebviewPanel('mqexplorerChannelProperties', title, vscode.ViewColumn.One, { enableScripts: false })
+                    .webview.html = propertiesPage(title, properties);
             } catch (error) {
                 vscode.window.showErrorMessage(`Error getting channel properties: ${(error as Error).message}`);
             }
@@ -550,7 +297,7 @@ export function registerCommands(context: vscode.ExtensionContext, treeDataProvi
                 // Refresh the tree view
                 treeDataProvider.refresh();
             } catch (error) {
-                vscode.window.showErrorMessage(`Error starting channel: ${(error as Error).message}`);
+                showOperationError('Error starting channel', error, item.profileId);
             }
         })
     );
@@ -594,7 +341,7 @@ export function registerCommands(context: vscode.ExtensionContext, treeDataProvi
                 // Refresh the tree view
                 treeDataProvider.refresh();
             } catch (error) {
-                vscode.window.showErrorMessage(`Error stopping channel: ${(error as Error).message}`);
+                showOperationError('Error stopping channel', error, item.profileId);
             }
         })
     );
@@ -640,24 +387,7 @@ export function registerCommands(context: vscode.ExtensionContext, treeDataProvi
     context.subscriptions.push(
         vscode.commands.registerCommand('mqexplorer.exportConnectionProfiles', async () => {
             try {
-                // Get the connection manager
-                const connectionManager = ConnectionManager.getInstance(context);
-
-                // Ask if passwords should be included
-                const includePasswords = await vscode.window.showQuickPick(
-                    [
-                        { label: 'No', description: 'Export without passwords (recommended)', value: false },
-                        { label: 'Yes', description: 'Export with passwords (security risk)', value: true }
-                    ],
-                    { placeHolder: 'Include passwords in export?' }
-                );
-
-                if (!includePasswords) {
-                    return; // User cancelled
-                }
-
-                // Export profiles
-                const json = await connectionManager.exportConnectionProfiles(includePasswords.value as boolean);
+                const json = await connectionManager.exportConnectionProfiles();
 
                 // Show save dialog
                 const uri = await vscode.window.showSaveDialog({
@@ -676,7 +406,7 @@ export function registerCommands(context: vscode.ExtensionContext, treeDataProvi
                 // Write to file
                 await vscode.workspace.fs.writeFile(uri, Buffer.from(json, 'utf8'));
 
-                vscode.window.showInformationMessage(`Connection profiles exported to ${uri.fsPath}`);
+                vscode.window.showInformationMessage(`Connection profiles exported to ${uri.fsPath}. Passwords and keys are not included.`);
             } catch (error) {
                 vscode.window.showErrorMessage(`Error exporting connection profiles: ${(error as Error).message}`);
             }
@@ -706,16 +436,29 @@ export function registerCommands(context: vscode.ExtensionContext, treeDataProvi
                 const buffer = await vscode.workspace.fs.readFile(uri[0]);
                 const json = new TextDecoder().decode(buffer);
 
-                // Get the connection manager
-                const connectionManager = ConnectionManager.getInstance(context);
-
-                // Import profiles
-                const count = await connectionManager.importConnectionProfiles(json);
-
-                vscode.window.showInformationMessage(`Imported ${count} connection profiles`);
-
-                // Refresh the tree view
+                const imported = await connectionManager.importConnectionProfiles(json);
                 treeDataProvider.refresh();
+
+                // Exports hold no secrets, so ask for the ones that are needed
+                let skipped = 0;
+                for (const profile of imported) {
+                    for (const secret of await connectionManager.missingSecrets(profile)) {
+                        const value = await vscode.window.showInputBox({
+                            title: `${secret.label} for "${profile.name}"`,
+                            prompt: 'Stored in VS Code secret storage. Press Escape to skip.',
+                            password: true,
+                            ignoreFocusOut: true
+                        });
+                        if (value) {
+                            await connectionManager.storeSecret(secret, value);
+                        } else {
+                            skipped++;
+                        }
+                    }
+                }
+
+                vscode.window.showInformationMessage(`Imported ${imported.length} connection profiles` +
+                    (skipped ? `. ${skipped} passwords or keys were skipped; add them by editing the profile.` : ''));
             } catch (error) {
                 vscode.window.showErrorMessage(`Error importing connection profiles: ${(error as Error).message}`);
             }

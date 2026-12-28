@@ -1,273 +1,185 @@
-# MQExplorer User Guide
+# MQ Explorer user guide
 
-This comprehensive guide will help you get the most out of the MQExplorer extension for Visual Studio Code. MQExplorer allows you to connect to, browse, and manage messages across multiple messaging systems directly from your VS Code environment.
+- [Connect](#connect)
+- [Environments and read-only connections](#environments-and-read-only-connections)
+- [Browse messages](#browse-messages)
+- [Fix dead letters](#fix-dead-letters)
+- [Send messages](#send-messages)
+- [Delete and clear](#delete-and-clear)
+- [Watch queues](#watch-queues)
+- [IBM MQ remote queues](#ibm-mq-remote-queues)
+- [Audit log](#audit-log)
+- [Settings](#settings)
+- [Problems and answers](#problems-and-answers)
 
-## Table of Contents
+## Connect
 
-1. [Installation](#installation)
-2. [Getting Started](#getting-started)
-3. [Connection Management](#connection-management)
-   - [IBM MQ Connections](#ibm-mq-connections)
-   - [RabbitMQ Connections](#rabbitmq-connections)
-   - [Kafka Connections](#kafka-connections)
-   - [ActiveMQ Connections](#activemq-connections)
-   - [Azure Service Bus Connections](#azure-service-bus-connections)
-   - [AWS SQS Connections](#aws-sqs-connections)
-4. [Browsing Queues and Topics](#browsing-queues-and-topics)
-5. [Working with Messages](#working-with-messages)
-   - [Browsing Messages](#browsing-messages)
-   - [Putting Messages](#putting-messages)
-   - [Deleting Messages](#deleting-messages)
-6. [Queue Management](#queue-management)
-7. [Troubleshooting](#troubleshooting)
-8. [Advanced Features](#advanced-features)
+Select **+** in the MQ Explorer view, choose a broker, fill in the form and select **Test Connection**. Passwords and keys go to VS Code's Secret Storage.
 
-## Installation
+### RabbitMQ
 
-1. Open Visual Studio Code
-2. Go to the Extensions view by clicking on the Extensions icon in the Activity Bar or pressing `Ctrl+Shift+X`
-3. Search for "MQExplorer"
-4. Click the Install button
-5. Once installed, you'll see the MQExplorer icon in the Activity Bar
+| Field | Notes |
+| --- | --- |
+| Host, port | The AMQP port, usually 5672, or 5671 with TLS |
+| Management API URL | Such as `https://rabbit.example.com:15671`. Lists queues, counts and exchanges |
+| Management username, password | Only if they differ from the AMQP login |
+| Management CA certificate | The PEM text, if the server uses your own certificate authority |
+| Virtual host | `/` if you leave it empty |
 
-## Getting Started
+### Azure Service Bus
 
-After installing MQExplorer, you'll need to create a connection profile to connect to your messaging system:
+| Sign in with | What you need |
+| --- | --- |
+| Connection string | From the Azure portal |
+| My VS Code account | The namespace, such as `shop.servicebus.windows.net` |
+| Client secret | Namespace, tenant ID, client ID and secret |
 
-1. Click on the MQExplorer icon in the Activity Bar
-2. Click the "+" button in the MQExplorer view to add a new connection profile
-3. Select the messaging provider type you want to connect to
-4. Fill in the connection details (see provider-specific sections below)
-5. Click "Test Connection" to verify your settings
-6. Click "Save" to save the connection profile
-7. Right-click on the saved profile and select "Connect" to establish a connection
+| To do this | Role, or key right |
+| --- | --- |
+| List queues and see counts | Azure Service Bus Data Owner, or Manage |
+| Browse, delete | Azure Service Bus Data Receiver, or Listen |
+| Send | Azure Service Bus Data Sender, or Send |
 
-## Connection Management
+Resending needs both the Receiver and the Sender role. If you may not list queues, type their names under **Known queues**.
 
-### IBM MQ Connections
+### AWS SQS
 
-To connect to an IBM MQ queue manager:
+| Sign in with | Notes |
+| --- | --- |
+| AWS profile | Reads your AWS config files. Works with IAM Identity Center (SSO), roles and MFA |
+| Default credential chain | Environment variables, default profile or machine role |
+| Access keys | Stored in Secret Storage |
 
-1. Select "IBM MQ" as the provider type
-2. Enter the following details:
-   - **Queue Manager**: The name of the queue manager
-   - **Host**: The hostname or IP address of the MQ server
-   - **Port**: The listener port (default: 1414)
-   - **Channel**: The server connection channel (e.g., "SYSTEM.DEF.SVRCONN")
-   - **Username** (optional): Your MQ username if authentication is required
-   - **Password** (optional): Your MQ password
-   - **Use TLS**: Check this if you need to use a secure connection
+If an SSO sign-in has expired, MQ Explorer offers a terminal with the `aws sso login` command ready to run.
 
-Example:
-```
-Queue Manager: QM1
-Host: localhost
-Port: 1414
-Channel: DEV.APP.SVRCONN
-Username: app
-Password: password
-```
+### IBM MQ
 
-### RabbitMQ Connections
+Enter the queue manager, host, port, channel, and a username and password if needed. If your user may not run admin commands, type the queue names under **Known queues**.
 
-To connect to a RabbitMQ broker:
+### Kafka
 
-1. Select "RabbitMQ" as the provider type
-2. Enter the following details:
-   - **Host**: The hostname or IP address of the RabbitMQ server
-   - **Port**: The AMQP port (default: 5672)
-   - **Virtual Host**: The virtual host to connect to (default: "/")
-   - **Username**: Your RabbitMQ username (default: "guest")
-   - **Password**: Your RabbitMQ password (default: "guest")
-   - **Use TLS**: Check this if you need to use a secure connection
+Enter the brokers as `host:port`, separated by commas. SSL and SASL are supported.
 
-Example:
-```
-Host: localhost
-Port: 5672
-Virtual Host: /
-Username: guest
-Password: guest
-```
+### ActiveMQ
 
-### Kafka Connections
+Uses STOMP, usually on port 61613. STOMP gives no message counts, so the tree shows names only.
 
-To connect to a Kafka cluster:
+## Environments and read-only connections
 
-1. Select "Kafka" as the provider type
-2. Enter the following details:
-   - **Brokers**: Comma-separated list of broker addresses (host:port)
-   - **Client ID**: A unique identifier for your client (default: "mqexplorer")
-   - **Use SSL/TLS**: Check this if you need to use a secure connection
-   - **Use SASL Authentication**: Check this if you need to authenticate
-   - **SASL Mechanism**: Select the authentication mechanism (PLAIN, SCRAM-SHA-256, SCRAM-SHA-512)
-   - **Username**: Your Kafka username
-   - **Password**: Your Kafka password
-   - **Connection Timeout**: Timeout in milliseconds (default: 30000)
-   - **Authentication Timeout**: Timeout in milliseconds (default: 10000)
+Mark each connection as Local, Test or Prod. The badge and its color show everywhere, such as `[PROD] Shop`.
 
-Example:
-```
-Brokers: localhost:9092
-Client ID: mqexplorer
-Use SSL/TLS: No
-Use SASL Authentication: No
-```
+- A Prod connection is read-only. Change this with **Read-only** in the form.
+- To make changes, select the unlock icon and type the connection's name. It locks again after 15 minutes, or when you select **Lock**.
+- Browsing RabbitMQ and SQS changes messages a little, so read-only connections block it. To allow it, turn on **Allow browsing while read-only**.
 
-### ActiveMQ Connections
+## Browse messages
 
-To connect to an ActiveMQ broker:
+Select the eye icon on a queue. Select a message to see it as text, JSON, XML or hex, with its properties.
 
-1. Select "ActiveMQ" as the provider type
-2. Enter the following details:
-   - **Host**: The hostname or IP address of the ActiveMQ server
-   - **Port**: The STOMP port (default: 61613)
-   - **Use SSL/TLS**: Check this if you need to use a secure connection
-   - **Login** (optional): Your ActiveMQ username
-   - **Passcode** (optional): Your ActiveMQ password
-   - **Host Header** (optional): The host header value
-   - **Heart Beat**: Heart beat interval in milliseconds (default: "10000,10000")
-   - **Accept Version**: STOMP protocol versions (default: "1.0,1.1,1.2")
-   - **Connection Timeout**: Timeout in milliseconds (default: 10000)
-   - **Reconnect Options**: Configure reconnection behavior
+- The filter searches only the messages on the current page.
+- Large bodies load when you ask for them. The limit is a setting.
 
-Example:
-```
-Host: localhost
-Port: 61613
-Login: admin
-Passcode: admin
+| Broker | What browsing does |
+| --- | --- |
+| Service Bus, IBM MQ, Kafka, ActiveMQ | Changes nothing |
+| RabbitMQ | Returns the messages marked as redelivered. Before RabbitMQ 4, a quorum queue counts each browse as a delivery, and the browser warns about its limit |
+| SQS | Hides messages while the page loads and raises their receive count. A queue with a low maximum receive count can move them to its dead-letter queue |
+
+## Fix dead letters
+
+1. Expand a queue and select **Dead letters**.
+2. Select a message and open the **Dead-letter history** tab.
+3. To correct it, select **Edit and Resend**. To send messages as they are, tick them and select **Resend Selected**, or select **Resend All**.
+![Dead-letter history of a message](images/dead-letter-history.png)
+
+4. Check the target and the warnings in the preview, add a note for the audit log if you like, and select **Resend**.
+
+Good to know:
+
+- **Originals stay by default.** Turn on `mqexplorer.deadLetters.removeOriginalAfterResend` to remove each one after its copy is confirmed.
+- **Cancel** stops after the messages in progress. Nothing is lost.
+- **Service Bus subscriptions** cannot be sent to directly. A resend goes to the topic, so other subscriptions can get the message too. The preview says so.
+- **SQS** also has **Redrive All to Source Queues**, which AWS runs on its side. You can cancel it.
+- **Service Bus sessions:** dead letters of queues with sessions work. Deleting their normal messages is not supported yet.
+
+## Send messages
+
+Select the arrow icon on a queue, topic or exchange. The form shows only the fields your broker uses. It stays open after sending, with a link to the new message.
+
+![Send form for a RabbitMQ queue](images/send.png)
+
+### Message templates
+
+Put files in `.mqexplorer/messages` in your workspace, then choose **Send from Template** on a queue. Any file is used as the message body. To set properties as well, use this format:
+
+```json
+{
+  "$schema": "mqexplorer-template-v1",
+  "name": "New order",
+  "body": { "orderId": 1042 },
+  "contentType": "application/json",
+  "properties": { "tenant": "eu" },
+  "rabbitmq": { "routingKey": "order.created" }
+}
 ```
 
-### Azure Service Bus Connections
+- Use `bodyFile` instead of `body` to read the body from another file in the workspace.
+- A section named `rabbitmq`, `azureservicebus`, `awssqs`, `ibmmq`, `kafka` or `activemq` applies to that broker only.
+- MQ Explorer warns you if a template looks like it holds a secret.
 
-To connect to Azure Service Bus:
+## Delete and clear
 
-1. Select "Azure Service Bus" as the provider type
-2. Choose one of the authentication methods:
-   - **Connection String**: Use a connection string from the Azure portal
-   - **Azure Active Directory**: Use Azure AD authentication
-3. For Connection String authentication:
-   - **Connection String**: The connection string from the Azure portal
-4. For Azure AD authentication:
-   - **Fully Qualified Namespace**: The namespace (e.g., "myservicebus.servicebus.windows.net")
-   - **Tenant ID**: Your Azure AD tenant ID
-   - **Client ID**: Your application's client ID
-   - **Client Secret**: Your application's client secret
-5. Configure retry options as needed
+Tick messages and select **Delete Selected**, or use **Clear Queue** in the menu of a queue. Clearing, and deleting more than one message, asks you to type the queue name.
 
-Example (Connection String):
-```
-Connection String: Endpoint=sb://myservicebus.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=yourkey
-```
+- If some messages could not be deleted, the report says which and why.
+- On Service Bus, a delete has to receive the messages in front. It is refused if that would move another message to the dead letters.
+- Kafka and ActiveMQ offer neither. Kafka removes messages by its retention settings, and ActiveMQ has Purge in its web console.
 
-### AWS SQS Connections
+## Watch queues
 
-To connect to AWS SQS:
+Choose **Pin to Watch** on a queue or its dead letters (RabbitMQ, Service Bus and SQS). Counts update every 10 seconds while you are connected, and no messages are read.
 
-1. Select "AWS SQS" as the provider type
-2. Enter the following details:
-   - **Region**: The AWS region (e.g., "us-east-1")
-   - **Authentication Method**: Choose between profile credentials or direct credentials
-   - For profile credentials:
-     - **Profile Name**: The name of the AWS profile (default: "default")
-   - For direct credentials:
-     - **Access Key ID**: Your AWS access key ID
-     - **Secret Access Key**: Your AWS secret access key
-     - **Session Token** (optional): Your AWS session token
-   - **Custom Endpoint URL** (optional): For local development or custom endpoints
-   - **Queue URL Prefix** (optional): Custom queue URL prefix
-   - Configure retry options as needed
+You get one alert when a count reaches its threshold, and no more until it has dropped below. Use **Set Alert Thresholds** on a pin to change its limits.
 
-Example:
-```
-Region: us-east-1
-Access Key ID: AKIAIOSFODNN7EXAMPLE
-Secret Access Key: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
-```
+## IBM MQ remote queues
 
-## Browsing Queues and Topics
+- Remote, alias and model queues are listed with their target.
+- You can send to a remote queue. It holds no messages, so there is nothing to browse, delete or clear.
+- **Browse Transmission Queue** shows messages that wait to be sent, with their destination. They can only be looked at.
+- **Open Target Queue** goes to the queue on the other queue manager, if you have a connection to it.
 
-After connecting to a messaging system:
+## Audit log
 
-1. The queues/topics will be displayed in the MQExplorer view
-2. Click on a queue/topic to see its properties in the details panel
-3. Use the search box to filter queues/topics by name
-4. Right-click on a queue/topic to see available actions:
-   - **Browse Messages**: View messages in the queue/topic
-   - **Put Message**: Send a message to the queue/topic
-   - **Clear Queue**: Remove all messages from the queue
-   - **Refresh**: Update the queue/topic information
+Every send, resend, delete and clear is recorded in a file on your computer: when, where, how many, and the result. Message content is never recorded. A run that was interrupted has a start and no end.
 
-## Working with Messages
+Use **Show**, **Export** or **Clear Audit Log** in the Command Palette.
 
-### Browsing Messages
+## Settings
 
-To browse messages in a queue/topic:
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `mqexplorer.safety.unlockMinutes` | `15` | How long a connection stays unlocked |
+| `mqexplorer.safety.prodReadOnlyByDefault` | `true` | Makes a connection read-only when you mark it as Prod |
+| `mqexplorer.deadLetters.removeOriginalAfterResend` | `false` | Removes a dead letter after its copy is confirmed |
+| `mqexplorer.browse.maxMessages` | `100` | Messages per page |
+| `mqexplorer.messageSizeLimit` | `1048576` | Bodies larger than this many bytes load only on request |
+| `mqexplorer.defaultMessageFormat` | `auto` | The tab that opens first |
+| `mqexplorer.sqs.browseVisibilitySeconds` | `5` | How long SQS may hide messages while a page loads |
+| `mqexplorer.watch.intervalSeconds` | `10` | How often pinned queues are read |
+| `mqexplorer.watch.defaultBacklogThreshold` | `1000` | Alert at this many messages |
+| `mqexplorer.watch.defaultDeadLetterThreshold` | `1` | Alert at this many dead letters |
+| `mqexplorer.templates.folder` | `.mqexplorer/messages` | Where templates are |
+| `mqexplorer.connectionTimeout` | `30` | Seconds to wait for a connection |
+| `mqexplorer.showStatusBarItem` | `true` | Shows the lock state in the status bar |
 
-1. Right-click on a queue/topic and select "Browse Messages"
-2. The message browser will open, showing a list of messages
-3. Click on a message to view its content and properties
-4. Use the format selector to view the message in different formats (Text, Hex, JSON, XML)
-5. Use the "Save" button to save the message content to a file
+## Problems and answers
 
-### Putting Messages
-
-To put a message to a queue/topic:
-
-1. Right-click on a queue/topic and select "Put Message"
-2. The message editor will open
-3. Enter the message content in the editor
-4. Set message properties as needed (varies by provider)
-5. Click "Send" to put the message to the queue/topic
-6. Alternatively, use "Load from File" to load message content from a file
-
-### Deleting Messages
-
-Kafka and ActiveMQ do not support deleting individual messages, so Delete is not shown for them.
-
-On RabbitMQ and Azure Service Bus, the broker counts one more delivery for the messages in front of the one you delete. If that would move a Service Bus message to the dead-letter queue, the delete is refused.
-
-To delete messages:
-
-1. In the message browser, select one or more messages
-2. Right-click and select "Delete Selected Messages"
-3. Confirm the deletion when prompted
-4. To clear all messages from a queue, right-click on the queue and select "Clear Queue"
-
-## Queue Management
-
-MQExplorer provides various queue management features:
-
-1. **View Queue Properties**: Click on a queue to see its properties
-2. **Clear Queue**: Right-click on a queue and select "Clear Queue"
-3. **Refresh Queue**: Right-click on a queue and select "Refresh"
-
-## Troubleshooting
-
-If you encounter issues with MQExplorer:
-
-1. **Connection Problems**:
-   - Verify your connection details
-   - Check that the messaging server is running and accessible
-   - Ensure you have the necessary permissions
-   - Check firewall settings
-
-2. **Message Browsing Issues**:
-   - For large messages, try increasing the message size limit in settings
-   - If messages appear corrupted, check the message format
-
-3. **Performance Issues**:
-   - For large queues, use filtering to limit the number of messages displayed
-   - Close unused connections to free up resources
-
-## Advanced Features
-
-MQExplorer includes several advanced features:
-
-1. **Export/Import Connection Profiles**: Share connection profiles between team members
-2. **Message Filtering**: Filter messages by properties or content
-3. **Batch Operations**: Perform operations on multiple messages at once
-4. **Custom Message Properties**: Set provider-specific message properties
-
-For more detailed information, please refer to the provider-specific documentation.
+| Problem | What to do |
+| --- | --- |
+| RabbitMQ shows a certificate error | Paste your CA certificate into the form. Turn off the certificate check only on a network you trust |
+| Service Bus says listing is not allowed | Ask for the Data Owner role, or type the names under **Known queues** |
+| The AWS sign-in has expired | Run the `aws sso login` command that MQ Explorer offers, then connect again |
+| IBM MQ lists no queues | Type the names under **Known queues**, or ask for the right to run admin commands |
+| A button is grey | Hold the pointer over it. The connection is probably read-only |
+| A count shows `?` | The broker did not give one |
+| Something else | Open **View > Output**, choose the MQ Explorer channel of your broker, and [open an issue](https://github.com/spockstein/mqexplorer/issues) |

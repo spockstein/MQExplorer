@@ -6,7 +6,15 @@ export interface ConnectionProfile {
     name: string;
     providerType: string;
     connectionParams: Record<string, any>;
+    /** Left out until the user chooses one. */
+    environment?: Environment;
+    /** Left out means it follows the environment: prod is read-only. */
+    readOnly?: boolean;
+    /** Allows RabbitMQ and SQS browse, which changes messages, while read-only. */
+    allowBrowseWithSideEffects?: boolean;
 }
+
+export type Environment = 'local' | 'test' | 'prod';
 
 /**
  * Represents an IBM MQ connection profile
@@ -38,7 +46,14 @@ export interface RabbitMQConnectionProfile extends ConnectionProfile {
     connectionParams: {
         host: string;
         port: number;
-        managementPort?: number; // Management API port (default: 15672)
+        managementPort?: number; // Used by profiles from before 0.6; see managementUrl
+        managementUrl?: string;
+        managementUsername?: string; // Left out means the broker login is used
+        managementPassword?: string; // stored in SecretStorage
+        managementTls?: {
+            ca?: string; // PEM text
+            rejectUnauthorized?: boolean; // default true
+        };
         vhost?: string;
         username?: string;
         password?: string; // password is stored separately in SecretStorage
@@ -105,8 +120,12 @@ export interface ActiveMQConnectionProfile extends ConnectionProfile {
 export interface AzureServiceBusConnectionProfile extends ConnectionProfile {
     providerType: 'azureservicebus';
     connectionParams: {
+        authMethod?: 'connectionString' | 'clientSecret' | 'vscode';
         connectionString?: string; // Connection string is stored separately in SecretStorage
         fullyQualifiedNamespace?: string;
+        tenantId?: string; // For sign-in through VS Code
+        knownQueues?: string[]; // Used when listing is not allowed
+        knownSubscriptions?: string[]; // As topic/subscription
         entityPath?: string; // Queue or topic name
         credential?: {
             clientId?: string;
@@ -129,6 +148,7 @@ export interface AzureServiceBusConnectionProfile extends ConnectionProfile {
 export interface AWSSQSConnectionProfile extends ConnectionProfile {
     providerType: 'awssqs';
     connectionParams: {
+        authMethod?: 'profile' | 'default' | 'keys';
         region: string;
         credentials?: {
             accessKeyId: string;
@@ -141,5 +161,6 @@ export interface AWSSQSConnectionProfile extends ConnectionProfile {
         retryMode?: 'standard' | 'adaptive';
         useProfileCredentials?: boolean; // Whether to use AWS credentials from the shared credentials file
         profile?: string; // Profile name in the shared credentials file
+        knownQueues?: string[]; // Used when listing is not allowed
     };
 }

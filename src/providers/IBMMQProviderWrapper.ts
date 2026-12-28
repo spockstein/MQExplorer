@@ -9,6 +9,7 @@ import * as vscode from 'vscode';
 export class IBMMQProviderWrapper implements IMQProvider {
     private actualProvider: IMQProvider | null = null;
     private outputChannel: vscode.OutputChannel;
+    private connectionManager: unknown;
 
     constructor() {
         this.outputChannel = vscode.window.createOutputChannel('MQExplorer: IBM MQ');
@@ -26,6 +27,7 @@ export class IBMMQProviderWrapper implements IMQProvider {
                 // If successful, load the actual provider
                 const { IBMMQProvider } = require('./IBMMQProvider');
                 this.actualProvider = new IBMMQProvider();
+                (this.actualProvider as any).setConnectionManager?.(this.connectionManager);
                 this.outputChannel.appendLine('✅ IBM MQ provider loaded successfully');
             } catch (error) {
                 const errorMessage = `IBM MQ library not available: ${(error as Error).message}`;
@@ -129,10 +131,9 @@ export class IBMMQProviderWrapper implements IMQProvider {
         return ChannelStatus.UNKNOWN;
     }
 
-    // Pass through any additional methods that might exist on the actual provider
-    setConnectionManager(connectionManager: any): void {
-        if (this.actualProvider && 'setConnectionManager' in this.actualProvider) {
-            (this.actualProvider as any).setConnectionManager(connectionManager);
-        }
+    /** Kept until the real provider is loaded, so its queue updates reach the views. */
+    setConnectionManager(connectionManager: unknown): void {
+        this.connectionManager = connectionManager;
+        (this.actualProvider as any)?.setConnectionManager?.(connectionManager);
     }
 }

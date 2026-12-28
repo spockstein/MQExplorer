@@ -32,8 +32,6 @@ const browse = () => provider.browseMessages(QUEUE, { limit: 100 });
 before(async () => {
     await provider.connect({ connectionString });
     await provider.clearQueue(QUEUE);
-    // The SDK cannot reach the emulator's admin API, which has no TLS
-    setDeliveryLimit(async () => ({ maxDeliveryCount: 3 }));
 });
 after(async () => {
     await provider.clearQueue(QUEUE);
@@ -45,7 +43,7 @@ test('deletes only the selected messages and never dead-letters the others', asy
     await drainDeadLetters();
     const sender = client.createSender(QUEUE);
     // Every message has the same ID, which must not confuse the delete
-    await sender.sendMessages(Array.from({ length: 20 }, (_, i) => ({ body: `m${i + 1}`, messageId: 'same' })));
+    await sender.sendMessages(Array.from({ length: 20 }, (_, i) => ({ body: Buffer.from(`m${i + 1}`), messageId: 'same' })));
     await sender.close();
 
     let page = await browse();
@@ -54,7 +52,7 @@ test('deletes only the selected messages and never dead-letters the others', asy
 
     page = await browse();
     assert.equal(page.length, 19);
-    assert.equal(page.some(m => m.payload === 'm15'), false);
+    assert.equal(page.some(m => m.payload.toString() === 'm15'), false);
     assert.ok(page.every(m => (m.properties.deliveryCount || 0) <= 1), 'a delivery count rose by more than one');
 
     // Second pass takes the messages in front to two of three deliveries

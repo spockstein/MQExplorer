@@ -2,6 +2,45 @@
 
 All notable changes to the "mqexplorer" extension will be documented in this file.
 
+## [Unreleased]
+
+### Important fix for ActiveMQ and Kafka
+- **ActiveMQ: browsing a queue removed its messages from the broker.** It also kept taking new ones until you disconnected. Browsing now leaves every message in place
+- **ActiveMQ**: Listing queues never finished, and left messages in a queue called `ActiveMQ.Management`. You can delete that queue
+- **ActiveMQ**: Sending now waits for the broker to confirm, and binary bodies are kept
+- **Kafka**: Browsing did not finish when a topic had enough messages to fill the page
+- **Kafka and ActiveMQ**: Clear Queue is hidden, because it never removed anything
+
+### Dead letters
+- Dead letters are shown below their queue on RabbitMQ, Service Bus and SQS, with reason, history and source
+- Edit and resend one message, or resend and delete many, with a preview, progress, cancel and a report
+- SQS: Redrive all to the source queues, with progress and cancel
+
+### Safety
+- Mark connections as Local, Test or Prod. Prod is read-only until you unlock it, and locks again by itself
+- Clear and bulk delete ask for the queue name
+- An audit log on your computer records every change, without message content
+- Exported profiles no longer contain passwords and keys. Import asks for them
+
+### Watch
+- Pin queues to see live counts, and get one alert when a threshold is passed
+
+### Sending and signing in
+- Message templates in your workspace
+- New send form with routing keys, message attributes and FIFO groups. Fields that had no effect on IBM MQ are gone
+- RabbitMQ: exchanges show their bound queues and routing keys, and a message no queue would get is an error
+- RabbitMQ: management API over HTTPS, with your own CA and separate login
+- Service Bus: sign in with your VS Code Microsoft account
+- SQS: AWS profiles with IAM Identity Center (SSO), MFA and the default credential chain
+
+### IBM MQ
+- Remote, alias and model queues are listed with their target
+- Browse transmission queues, and open the target of a remote queue
+
+### Changed
+- The Queue Manager level is gone from the tree, except for IBM MQ
+- Broker libraries load when you first connect, so VS Code starts faster
+
 ## [0.5.19] - 2026-12-27
 
 ### 🐛 Critical Bug Fixes
