@@ -13,6 +13,9 @@ jobs:
     name: package (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    env:
+      # Tells the IBM MQ package and our release check that the client is left out on purpose
+      MQIJS_NOREDIST: ${{ matrix.noClient }}
     strategy:
       fail-fast: false
       matrix:
@@ -30,8 +33,6 @@ jobs:
       - uses: actions/setup-node@v7
         with: { node-version: 22, cache: npm }
       - run: npm ci
-        env:
-          MQIJS_NOREDIST: ${{ matrix.noClient }}
       - name: Build the package
         run: |
           name="mqexplorer-$(node -p "require('./package.json').version")-${{ matrix.target }}.vsix"

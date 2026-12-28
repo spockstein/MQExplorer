@@ -3,7 +3,12 @@
 set -euo pipefail
 folder=$(mktemp -d)
 trap 'rm -rf "$folder"' EXIT
-unzip -q "$1" -d "$folder"
+if command -v unzip >/dev/null; then
+    unzip -q "$1" -d "$folder"
+else
+    # The Windows machines of GitHub have no unzip, but the tar of Windows reads zip files
+    "$SYSTEMROOT/System32/tar.exe" -xf "$(cygpath -w "$1")" -C "$(cygpath -w "$folder")"
+fi
 client="$folder/extension/node_modules/ibmmq"
 
 test -f "$folder/extension/dist/extension.js"

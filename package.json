@@ -850,7 +850,7 @@
   },
   "scripts": {
     "vscode:prepublish": "npm run check:ibmmq && npm run package",
-    "check:ibmmq": "node -e \"require('ibmmq')\"",
+    "check:ibmmq": "node -e \"process.env.MQIJS_NOREDIST || require('ibmmq')\"",
     "compile": "webpack",
     "watch": "webpack --watch",
     "package": "cross-env NODE_ENV=production webpack --mode production --devtool hidden-source-map",
