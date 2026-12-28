@@ -2,7 +2,7 @@
 
 All notable changes to the "mqexplorer" extension will be documented in this file.
 
-## [Unreleased]
+## [0.6.0] - 2026-12-28
 
 ### Important fix for ActiveMQ and Kafka
 - **ActiveMQ: browsing a queue removed its messages from the broker.** It also kept taking new ones until you disconnected. Browsing now leaves every message in place
