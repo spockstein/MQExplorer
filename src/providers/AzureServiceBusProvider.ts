@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
-import { ServiceBusClient, ServiceBusAdministrationClient, ServiceBusReceiver, ServiceBusSender, ServiceBusMessage, RetryOptions } from '@azure/service-bus';
-import { ClientSecretCredential } from '@azure/identity';
+import { ServiceBusClient, ServiceBusAdministrationClient, ServiceBusReceiver, ServiceBusSender, ServiceBusMessage, ServiceBusReceivedMessage, RetryOptions } from '@azure/service-bus';
+import { ClientSecretCredential, TokenCredential } from '@azure/identity';
 import { v4 as uuidv4 } from 'uuid';
 import Long from 'long';
 import {
@@ -12,11 +12,175 @@ import {
     MessageProperties,
     QueueProperties,
     TopicProperties,
-    ChannelInfo,
-    ChannelStatus,
-    SubscriptionInfo
+    BrowsePage,
+    BrowsePageOptions,
+    EntityCounts,
+    EntityRef,
+    HeldMessage,
+    MessageEdits,
+    ProviderCapabilities,
+    ResendPreview,
+    ResendSender,
+    SettlementOptions,
+    SettlementSession,
+    SubscriptionInfo,
+    SubscriptionRule
 } from './IMQProvider';
 import { AzureServiceBusConnectionProfile } from '../models/connectionProfile';
+import { NOT_FOUND } from '../core/deleteResult';
+import { deleteByKeys } from '../core/bulkRunner';
+import { VsCodeAzureCredential } from './vscodeAzureCredential';
+
+/** Most messages a delete will read to reach the selected ones. */
+const MAX_DELETE_SCAN = 1000;
+/** Kept on a copy that had to get a new message ID. */
+const ORIGINAL_ID = 'mqexplorer-original-message-id';
+const EMULATOR_ADMIN_PORT = 5300;
+/** The SDK cannot send a longer time to live, and Service Bus uses a huge one for "never". */
+const MAX_TTL_MS = 0xffffffff;
+const RENEW_EVERY_MS = 10000;
+
+const LISTING = 'listing queues and reading counts needs the role "Azure Service Bus Data Owner", or a key with Manage. ' +
+    'Without it, enter the queue names in the connection profile';
+
+/** The emulator serves the admin API over plain HTTP on its own port. */
+const EMULATOR_ADMIN_POLICY = {
+    name: 'mqexplorerEmulator',
+    sendRequest: (request: any, next: (request: any) => Promise<any>) => {
+        const url = new URL(request.url);
+        url.protocol = 'http:';
+        url.port = String(EMULATOR_ADMIN_PORT);
+        request.url = url.toString();
+        request.allowInsecureConnection = true;
+        return next(request);
+    }
+};
+
+/**
+ * The client looks for a session receiver when a message has a session ID, and so
+ * cannot settle dead letters of session queues. This view of it has none.
+ */
+function settleable(message: ServiceBusReceivedMessage): ServiceBusReceivedMessage {
+    return Object.create(message, { sessionId: { value: undefined } });
+}
+
+function isDenied(error: unknown): boolean {
+    const { statusCode, code } = error as { statusCode?: number; code?: string };
+    return statusCode === 401 || statusCode === 403 || code === 'UnauthorizedAccess' || code === 'UnauthorizedRequestError';
+}
+
+/** Says which right is missing. Other errors are not changed. */
+function explain(error: unknown, needs: string): unknown {
+    return isDenied(error) ? Object.assign(new Error(`Not allowed: ${needs}.`), { code: 'UnauthorizedAccess' }) : error;
+}
+
+function toCounts(p: { activeMessageCount: number; deadLetterMessageCount: number; scheduledMessageCount?: number }): EntityCounts {
+    return { active: p.activeMessageCount, deadLetter: p.deadLetterMessageCount, scheduled: p.scheduledMessageCount };
+}
+
+function pathOf(ref: EntityRef): string {
+    return (ref.topicName ? `${ref.topicName}/${ref.name}` : ref.name) + (ref.subQueue ? '/$dlq' : '');
+}
+
+/** Where a message is resent to: a queue or a topic. */
+function targetOf(from: EntityRef, message?: Message): string | undefined {
+    if (from.subQueue) {
+        return from.topicName ?? from.name;
+    }
+    // A normal queue that dead letters are forwarded to. The source can be topic/Subscriptions/name
+    const source = message?.properties.deadLetterSource as string | undefined;
+    return source?.split(/\/subscriptions\//i)[0];
+}
+
+/** Runs work on every item, a few at a time. Returns how many failed. */
+async function inChunks<T>(items: T[], work: (item: T) => Promise<unknown>): Promise<number> {
+    let failed = 0;
+    for (let i = 0; i < items.length; i += 100) {
+        const results = await Promise.allSettled(items.slice(i, i + 100).map(work));
+        failed += results.filter(result => result.status === 'rejected').length;
+    }
+    return failed;
+}
+
+function toResend(raw: ServiceBusReceivedMessage, newId: boolean, edits?: MessageEdits): ServiceBusMessage {
+    const { DeadLetterReason: _reason, DeadLetterErrorDescription: _description, ...properties } =
+        { ...raw.applicationProperties } as NonNullable<ServiceBusMessage['applicationProperties']>;
+    for (const [name, value] of Object.entries(edits?.headers ?? {})) {
+        if (value === null) {
+            delete properties[name];
+        } else {
+            properties[name] = value;
+        }
+    }
+    if (newId && raw.messageId !== undefined && properties[ORIGINAL_ID] === undefined) {
+        properties[ORIGINAL_ID] = String(raw.messageId);
+    }
+    const message: ServiceBusMessage & { _rawAmqpMessage?: unknown } = {
+        body: raw.body,
+        messageId: newId ? uuidv4() : raw.messageId,
+        contentType: raw.contentType,
+        correlationId: raw.correlationId,
+        partitionKey: raw.partitionKey,
+        replyTo: raw.replyTo,
+        replyToSessionId: raw.replyToSessionId,
+        sessionId: raw.sessionId,
+        subject: raw.subject,
+        to: raw.to,
+        timeToLive: raw.timeToLive && raw.timeToLive < MAX_TTL_MS ? raw.timeToLive : undefined,
+        applicationProperties: properties
+    };
+    if (edits?.body !== undefined) {
+        message.body = Buffer.from(edits.body, 'utf8');
+    } else {
+        // Tells the SDK which AMQP section the body belongs in
+        message._rawAmqpMessage = { bodyType: raw._rawAmqpMessage.bodyType };
+    }
+    return message;
+}
+
+function toMessage(raw: ServiceBusReceivedMessage, ref: EntityRef): Message {
+    const { body } = raw;
+    const payload = typeof body === 'string' || Buffer.isBuffer(body) ? body
+        : body === undefined || body === null ? '' : JSON.stringify(body);
+    const sizeBytes = Buffer.byteLength(payload);
+    const isDeadLetter = ref.subQueue === 'deadLetter' || !!raw.deadLetterSource;
+    return {
+        id: String(raw.messageId ?? `no-id-${raw.sequenceNumber}`),
+        key: `seq:${raw.sequenceNumber}`,
+        correlationId: raw.correlationId !== undefined ? String(raw.correlationId) : undefined,
+        timestamp: raw.enqueuedTimeUtc,
+        payload,
+        sizeBytes,
+        deadLetter: isDeadLetter ? {
+            reason: raw.deadLetterReason,
+            description: raw.deadLetterErrorDescription,
+            deliveryCount: raw.deliveryCount
+        } : undefined,
+        properties: {
+            contentType: raw.contentType,
+            subject: raw.subject,
+            to: raw.to,
+            replyTo: raw.replyTo,
+            replyToSessionId: raw.replyToSessionId,
+            sessionId: raw.sessionId,
+            partitionKey: raw.partitionKey,
+            timeToLive: raw.timeToLive ? `${raw.timeToLive} ms` : undefined,
+            enqueuedTime: raw.enqueuedTimeUtc,
+            expiresAt: raw.expiresAtUtc,
+            scheduledEnqueueTime: raw.scheduledEnqueueTimeUtc,
+            deliveryCount: raw.deliveryCount,
+            sequenceNumber: raw.sequenceNumber?.toString(),
+            enqueuedSequenceNumber: raw.enqueuedSequenceNumber?.toString(),
+            state: raw.state,
+            deadLetterSource: raw.deadLetterSource,
+            deadLetterReason: raw.deadLetterReason,
+            deadLetterErrorDescription: raw.deadLetterErrorDescription,
+            messageSize: `${sizeBytes} bytes`,
+            ...(ref.topicName ? { topicName: ref.topicName, subscriptionName: ref.name } : {}),
+            applicationProperties: raw.applicationProperties
+        }
+    };
+}
 
 /**
  * Azure Service Bus Provider implementation
@@ -26,10 +190,8 @@ export class AzureServiceBusProvider implements IMQProvider {
     private adminClient: ServiceBusAdministrationClient | null = null;
     private connectionParams: AzureServiceBusConnectionProfile['connectionParams'] | null = null;
     private outputChannel: vscode.OutputChannel;
-    private messageCache: Map<string, Map<string, Message>> = new Map();
     private context: vscode.ExtensionContext | undefined;
     private connected: boolean = false;
-    private receivers: Map<string, ServiceBusReceiver> = new Map();
     private senders: Map<string, ServiceBusSender> = new Map();
 
     constructor() {
@@ -57,35 +219,25 @@ export class AzureServiceBusProvider implements IMQProvider {
                 };
             }
 
-            // Create Service Bus client
-            if (this.connectionParams.connectionString) {
-                // Connect using connection string
-                this.serviceBusClient = new ServiceBusClient(this.connectionParams.connectionString, { retryOptions });
-                this.adminClient = new ServiceBusAdministrationClient(this.connectionParams.connectionString);
-            } else if (this.connectionParams.useAadAuth && this.connectionParams.credential &&
-                       this.connectionParams.credential.clientId &&
-                       this.connectionParams.credential.clientSecret &&
-                       this.connectionParams.credential.tenantId &&
-                       this.connectionParams.fullyQualifiedNamespace) {
-                // Connect using Azure AD authentication
-                const credential = new ClientSecretCredential(
-                    this.connectionParams.credential.tenantId,
-                    this.connectionParams.credential.clientId,
-                    this.connectionParams.credential.clientSecret
-                );
-
-                this.serviceBusClient = new ServiceBusClient(
-                    this.connectionParams.fullyQualifiedNamespace,
-                    credential,
-                    { retryOptions }
-                );
-
-                this.adminClient = new ServiceBusAdministrationClient(
-                    this.connectionParams.fullyQualifiedNamespace,
-                    credential
-                );
+            const params = this.connectionParams;
+            const method = params.authMethod ?? (params.useAadAuth ? 'clientSecret' : 'connectionString');
+            if (method === 'connectionString') {
+                if (!params.connectionString) {
+                    throw new Error('Enter a connection string.');
+                }
+                this.serviceBusClient = new ServiceBusClient(params.connectionString, { retryOptions });
+                this.adminClient = new ServiceBusAdministrationClient(params.connectionString);
+                if (/UseDevelopmentEmulator=true/i.test(params.connectionString)) {
+                    // The client drops the additionalPolicies option
+                    this.adminClient.pipeline.addPolicy(EMULATOR_ADMIN_POLICY);
+                }
             } else {
-                throw new Error('Invalid connection parameters. Either connectionString or AAD credentials must be provided.');
+                if (!params.fullyQualifiedNamespace) {
+                    throw new Error('Enter the namespace, such as my-namespace.servicebus.windows.net.');
+                }
+                const credential = await this.createCredential(method);
+                this.serviceBusClient = new ServiceBusClient(params.fullyQualifiedNamespace, credential, { retryOptions });
+                this.adminClient = new ServiceBusAdministrationClient(params.fullyQualifiedNamespace, credential);
             }
 
             this.connected = true;
@@ -97,23 +249,25 @@ export class AzureServiceBusProvider implements IMQProvider {
         }
     }
 
+    private async createCredential(method: 'clientSecret' | 'vscode'): Promise<TokenCredential> {
+        const { tenantId, clientId, clientSecret } = this.connectionParams!.credential ?? {};
+        if (method === 'vscode') {
+            const credential = new VsCodeAzureCredential(this.connectionParams!.tenantId);
+            await credential.signIn();
+            return credential;
+        }
+        if (!tenantId || !clientId || !clientSecret) {
+            throw new Error('Enter the tenant ID, client ID and client secret.');
+        }
+        return new ClientSecretCredential(tenantId, clientId, clientSecret);
+    }
+
     /**
      * Disconnect from Azure Service Bus
      */
     public async disconnect(): Promise<void> {
         try {
             this.log('Disconnecting from Azure Service Bus');
-
-            // Close all receivers
-            for (const [queueName, receiver] of this.receivers.entries()) {
-                try {
-                    await receiver.close();
-                    this.log(`Closed receiver for ${queueName}`);
-                } catch (error) {
-                    this.log(`Error closing receiver for ${queueName}: ${(error as Error).message}`, true);
-                }
-            }
-            this.receivers.clear();
 
             // Close all senders
             for (const [queueName, sender] of this.senders.entries()) {
@@ -158,26 +312,36 @@ export class AzureServiceBusProvider implements IMQProvider {
             this.log('Listing queues');
 
             const queues: QueueInfo[] = [];
-
-            // Get all queues from Azure Service Bus
-            for await (const queueProperties of this.adminClient!.listQueues()) {
-                // Get runtime properties to get the actual message count
-                let activeMessageCount = 0;
-                try {
-                    const runtimeProps = await this.adminClient!.getQueueRuntimeProperties(queueProperties.name);
-                    activeMessageCount = runtimeProps.activeMessageCount || 0;
-                } catch (runtimeError) {
-                    this.log(`Warning: Could not get runtime properties for queue ${queueProperties.name}: ${(runtimeError as Error).message}`);
+            const addName = (name: string) => queues.push({
+                name, type: 'Queue', deadLetters: [{ ref: { kind: 'queue', name, subQueue: 'deadLetter' }, sharedBy: [name] }]
+            });
+            try {
+                // Paged calls that return the counts too
+                for await (const queue of this.adminClient!.listQueuesRuntimeProperties()) {
+                    const ref: EntityRef = { kind: 'queue', name: queue.name };
+                    queues.push({
+                        name: queue.name,
+                        depth: queue.activeMessageCount,
+                        type: 'Queue',
+                        description: `${queue.activeMessageCount} messages`,
+                        counts: toCounts(queue),
+                        deadLetters: [{ ref: { ...ref, subQueue: 'deadLetter' }, count: queue.deadLetterMessageCount, sharedBy: [queue.name] }]
+                    });
                 }
-
-                const queueInfo: QueueInfo = {
-                    name: queueProperties.name,
-                    depth: activeMessageCount,
-                    type: 'Queue',
-                    description: queueProperties.userMetadata || `${activeMessageCount} messages`
-                };
-
-                queues.push(queueInfo);
+            } catch (error) {
+                queues.length = 0;
+                const known = this.connectionParams?.knownQueues ?? [];
+                if ((error as { code?: string }).code === 'PARSE_ERROR') {
+                    // The emulator leaves out the counts, which the client cannot parse
+                    for await (const queue of this.adminClient!.listQueues()) {
+                        addName(queue.name);
+                    }
+                } else if (isDenied(error) && known.length > 0) {
+                    // Listing needs more rights than using a queue, so names can be typed in
+                    known.forEach(addName);
+                } else {
+                    throw explain(error, LISTING);
+                }
             }
 
             // Apply filter if provided
@@ -204,27 +368,25 @@ export class AzureServiceBusProvider implements IMQProvider {
 
             const topics: TopicInfo[] = [];
 
-            // Get all topics from Azure Service Bus
-            for await (const topicProperties of this.adminClient!.listTopics()) {
-                // Get runtime properties to get subscription count
-                let subscriptionCount = 0;
-                try {
-                    const runtimeProps = await this.adminClient!.getTopicRuntimeProperties(topicProperties.name);
-                    subscriptionCount = runtimeProps.subscriptionCount || 0;
-                } catch (runtimeError) {
-                    this.log(`Warning: Could not get runtime properties for topic ${topicProperties.name}: ${(runtimeError as Error).message}`);
+            try {
+                for await (const topic of this.adminClient!.listTopicsRuntimeProperties()) {
+                    topics.push({
+                        name: topic.name,
+                        topicString: topic.name,
+                        type: 'Topic',
+                        description: `${topic.subscriptionCount ?? 0} subscriptions`,
+                        status: 'Active',
+                        subscriptionCount: topic.subscriptionCount ?? 0
+                    });
                 }
-
-                const topicInfo: TopicInfo = {
-                    name: topicProperties.name,
-                    topicString: topicProperties.name,
-                    type: 'Topic',
-                    description: topicProperties.userMetadata || `${subscriptionCount} subscriptions`,
-                    status: 'Active',
-                    subscriptionCount: subscriptionCount
-                };
-
-                topics.push(topicInfo);
+            } catch (error) {
+                const known = this.knownSubscriptions();
+                if (!isDenied(error) || (known.length === 0 && !this.connectionParams?.knownQueues?.length)) {
+                    throw explain(error, LISTING);
+                }
+                for (const name of new Set(known.map(([topic]) => topic))) {
+                    topics.push({ name, topicString: name, type: 'Topic', status: 'Active', subscriptionCount: known.filter(([t]) => t === name).length });
+                }
             }
 
             // Apply filter if provided
@@ -240,131 +402,214 @@ export class AzureServiceBusProvider implements IMQProvider {
         }
     }
 
-    /**
-     * Browse messages in a queue (non-destructive peek)
-     * @param queueName Name of the queue to browse
-     * @param options Options for browsing (limit, filter, etc.)
-     */
-    public async browseMessages(queueName: string, options?: BrowseOptions): Promise<Message[]> {
+    /** Names typed into the profile as topic/subscription. */
+    private knownSubscriptions(): Array<[string, string]> {
+        return (this.connectionParams?.knownSubscriptions ?? [])
+            .map(text => text.split('/').map(part => part.trim()) as [string, string])
+            .filter(([topic, subscription]) => topic && subscription);
+    }
+
+    public getCapabilities(): ProviderCapabilities {
+        return { browse: 'safe', deadLetters: true, resend: true, redrive: false };
+    }
+
+    public async getCounts(ref: EntityRef): Promise<EntityCounts> {
+        this.checkConnection();
         try {
-            this.checkConnection();
-            this.log(`Browsing messages in queue: ${queueName}`);
+            return toCounts(ref.topicName
+                ? await this.adminClient!.getSubscriptionRuntimeProperties(ref.topicName, ref.name)
+                : await this.adminClient!.getQueueRuntimeProperties(ref.name));
+        } catch (error) {
+            throw explain(error, LISTING);
+        }
+    }
 
-            const limit = options?.limit || 10;
-            const startPosition = options?.startPosition || 0;
+    public async browseMessages(queueName: string, options?: BrowseOptions): Promise<Message[]> {
+        return this.browseFrom({ kind: 'queue', name: queueName }, options);
+    }
 
-            // First, get the current queue depth for diagnostics
-            try {
-                const runtimeProps = await this.adminClient!.getQueueRuntimeProperties(queueName);
-                this.log(`Queue ${queueName} runtime properties: activeMessageCount=${runtimeProps.activeMessageCount}, deadLetterMessageCount=${runtimeProps.deadLetterMessageCount}, scheduledMessageCount=${runtimeProps.scheduledMessageCount}`);
-            } catch (error) {
-                this.log(`Warning: Could not get queue runtime properties: ${(error as Error).message}`);
+    private async browseFrom(ref: EntityRef, options?: BrowseOptions): Promise<Message[]> {
+        const skip = options?.startPosition || 0;
+        const { messages } = await this.browse(ref, { limit: skip + (options?.limit || 10) });
+        return messages.slice(skip);
+    }
+
+    /** Peeks, which changes nothing. The cursor is the next sequence number. */
+    public async browse(ref: EntityRef, options: BrowsePageOptions): Promise<BrowsePage> {
+        this.checkConnection();
+        const receiver = this.createReceiver(ref);
+        try {
+            const messages: Message[] = [];
+            let from = Long.fromString(options.cursor ?? '0');
+            while (messages.length < options.limit) {
+                // One peek can return fewer messages than asked for
+                const page = await receiver.peekMessages(options.limit - messages.length, { fromSequenceNumber: from });
+                if (page.length === 0) {
+                    break;
+                }
+                messages.push(...page.map(message => toMessage(message, ref)));
+                from = page[page.length - 1].sequenceNumber!.add(1);
             }
-
-            // Get a receiver for the queue - note: peekMessages() is non-destructive regardless of receiveMode
-            const receiver = this.serviceBusClient!.createReceiver(queueName, { receiveMode: 'peekLock' });
-
-            // Peek messages from the queue (non-destructive operation)
-            // Always start from sequence number 0 to ensure we get messages from the beginning
-            // Without fromSequenceNumber, the SDK may use a cached sequence position
-            this.log(`Peeking up to ${limit} messages from queue: ${queueName}, starting from sequence 0`);
-            const sbMessages = await receiver.peekMessages(limit, { fromSequenceNumber: Long.fromNumber(0) });
-            this.log(`Peeked ${sbMessages.length} messages from queue: ${queueName}`);
-
-            // Convert to our Message format
-            const messages: Message[] = sbMessages.map(sbMessage => {
-                const messageId = sbMessage.messageId || uuidv4();
-                const correlationId = sbMessage.correlationId;
-                const timestamp = sbMessage.enqueuedTimeUtc;
-
-                // Get payload
-                let payload: string | Buffer;
-                if (typeof sbMessage.body === 'string') {
-                    payload = sbMessage.body;
-                } else if (Buffer.isBuffer(sbMessage.body)) {
-                    payload = sbMessage.body;
-                } else if (sbMessage.body !== undefined && sbMessage.body !== null) {
-                    payload = JSON.stringify(sbMessage.body);
-                } else {
-                    payload = '';
-                }
-
-                // Calculate message size (approximate based on payload)
-                let messageSize: number | undefined;
-                if (typeof payload === 'string') {
-                    messageSize = Buffer.byteLength(payload, 'utf8');
-                } else if (Buffer.isBuffer(payload)) {
-                    messageSize = payload.length;
-                }
-
-                // Create message properties with all ASB system properties
-                const properties: MessageProperties = {
-                    // Content properties
-                    contentType: sbMessage.contentType,
-                    subject: sbMessage.subject, // Also known as Label
-
-                    // Routing properties
-                    to: sbMessage.to,
-                    replyTo: sbMessage.replyTo,
-                    replyToSessionId: sbMessage.replyToSessionId,
-
-                    // Session and partition properties
-                    sessionId: sbMessage.sessionId,
-                    partitionKey: sbMessage.partitionKey,
-
-                    // Timing properties
-                    timeToLive: sbMessage.timeToLive ? `${sbMessage.timeToLive} ms` : undefined,
-                    enqueuedTime: sbMessage.enqueuedTimeUtc,
-                    expiresAt: sbMessage.expiresAtUtc,
-                    scheduledEnqueueTime: sbMessage.scheduledEnqueueTimeUtc,
-
-                    // Delivery properties
-                    deliveryCount: sbMessage.deliveryCount,
-                    sequenceNumber: sbMessage.sequenceNumber?.toString(),
-                    enqueuedSequenceNumber: sbMessage.enqueuedSequenceNumber?.toString(),
-                    lockToken: sbMessage.lockToken,
-                    lockedUntil: sbMessage.lockedUntilUtc,
-
-                    // State properties
-                    state: sbMessage.state,
-                    deadLetterSource: sbMessage.deadLetterSource,
-                    deadLetterReason: sbMessage.deadLetterReason,
-                    deadLetterErrorDescription: sbMessage.deadLetterErrorDescription,
-
-                    // Size
-                    messageSize: messageSize ? `${messageSize} bytes` : undefined,
-
-                    // Application properties (custom user properties)
-                    applicationProperties: sbMessage.applicationProperties
-                };
-
-                // Create message
-                const message: Message = {
-                    id: messageId,
-                    correlationId: correlationId ? String(correlationId) : undefined,
-                    timestamp,
-                    payload,
-                    properties
-                };
-
-                return message;
-            });
-
-            // Clear and rebuild the cache for this queue to ensure fresh data
-            this.messageCache.set(queueName, new Map());
-            const queueCache = this.messageCache.get(queueName)!;
-            messages.forEach(msg => {
-                queueCache.set(msg.id, msg);
-            });
-
-            // Close the receiver
-            await receiver.close();
-
-            this.log(`Retrieved ${messages.length} messages from queue: ${queueName}`);
-            return messages;
+            this.log(`Retrieved ${messages.length} messages from ${pathOf(ref)}`);
+            return { messages, nextCursor: messages.length === options.limit ? from.toString() : undefined };
         } catch (error) {
             this.log(`Error browsing messages: ${(error as Error).message}`, true);
-            throw error;
+            throw explain(error, 'reading needs the role "Azure Service Bus Data Receiver", or a key with Listen');
+        } finally {
+            await receiver.close();
+        }
+    }
+
+    /** Bodies and dates are left as they are, so a resend cannot change them. */
+    private createReceiver(ref: EntityRef): ServiceBusReceiver {
+        const options = { receiveMode: 'peekLock' as const, subQueueType: ref.subQueue, skipParsingBodyAsJson: true, skipConvertingDate: true };
+        return ref.topicName
+            ? this.serviceBusClient!.createReceiver(ref.topicName, ref.name, options)
+            : this.serviceBusClient!.createReceiver(ref.name, options);
+    }
+
+    /**
+     * Locks messages, and holds the ones that are not selected until the end. So each
+     * is received once, and its delivery count goes up by one at most.
+     */
+    public async openSettlement(ref: EntityRef, options: SettlementOptions): Promise<SettlementSession> {
+        this.checkConnection();
+        const client = this.serviceBusClient;
+        const held = new Map<string, ServiceBusReceivedMessage>();
+        const reasons = new Map<string, string>();
+        // Dead letters are never dead-lettered again. On a normal queue, reading can do that
+        let left = Number.POSITIVE_INFINITY;
+        const receiver = this.createReceiver(ref);
+        if (!ref.subQueue) {
+            try {
+                left = await this.checkDeleteIsSafe(receiver, ref, options.keys ?? [], reasons);
+            } catch (error) {
+                await receiver.close();
+                throw error;
+            }
+        }
+
+        return {
+            isConnected: () => this.serviceBusClient === client && !receiver.isClosed,
+            missingReason: key => reasons.get(key) ?? 'message is locked by another receiver or no longer on the queue',
+            receive: async max => {
+                const wanted = Math.min(max, left);
+                let batch: ServiceBusReceivedMessage[] = [];
+                for (let tries = 0; wanted > 0 && batch.length === 0 && tries < 4 && !receiver.isClosed; tries++) {
+                    // Nothing can also mean a slow broker, so only stop at once when a peek shows nothing more
+                    if (tries > 0 && !await this.hasMore(receiver, held)) {
+                        break;
+                    }
+                    batch = await receiver.receiveMessages(wanted, { maxWaitTimeInMs: 3000 });
+                }
+                left -= batch.length;
+                return batch.map((raw): HeldMessage => {
+                    const message = toMessage(raw, ref);
+                    held.set(message.key!, raw);
+                    return { key: message.key!, message, raw };
+                });
+            },
+            remove: async message => {
+                await receiver.completeMessage(settleable(message.raw as ServiceBusReceivedMessage));
+                held.delete(message.key);
+            },
+            keepAliveMs: RENEW_EVERY_MS,
+            keepAlive: async () => {
+                const soon = Date.now() + 3 * RENEW_EVERY_MS;
+                await inChunks([...held.values()].filter(m => m.lockedUntilUtc && m.lockedUntilUtc.getTime() < soon),
+                    message => receiver.renewMessageLock(settleable(message)));
+            },
+            close: async () => {
+                const notReleased = await inChunks([...held.values()], message => receiver.abandonMessage(settleable(message)));
+                if (notReleased > 0) {
+                    this.log(`${notReleased} messages could not be released now; they return when their lock expires`);
+                }
+                await receiver.close();
+            }
+        };
+    }
+
+    /** Whether the queue has messages that this session does not hold. */
+    private async hasMore(receiver: ServiceBusReceiver, held: Map<string, ServiceBusReceivedMessage>): Promise<boolean> {
+        const page = await receiver.peekMessages(Math.min(held.size + 1, 250), { fromSequenceNumber: Long.fromNumber(0) });
+        const ours = new Set([...held.values()].map(m => m.sequenceNumber!.toString()));
+        // A full page of our own messages does not say what comes after it
+        return page.some(m => !ours.has(m.sequenceNumber!.toString())) || page.length === 250;
+    }
+
+    /**
+     * A dead letter of a queue goes back to the queue. One of a subscription goes to
+     * its topic, because a subscription cannot be sent to.
+     */
+    public async openSender(from: EntityRef): Promise<ResendSender> {
+        this.checkConnection();
+        const senders = new Map<string, Promise<{ sender: ServiceBusSender; mayDiscard: boolean }>>();
+        const open = (target: string) => {
+            let opened = senders.get(target);
+            if (!opened) {
+                opened = this.describeTarget(target).then(({ mayDiscard }) =>
+                    ({ sender: this.serviceBusClient!.createSender(target), mayDiscard }));
+                senders.set(target, opened);
+            }
+            return opened;
+        };
+        const own = targetOf(from);
+        const { sessions } = own ? await this.describeTarget(own) : { sessions: true };
+        return {
+            concurrency: sessions ? 1 : 10,
+            send: async (held, edits) => {
+                const target = targetOf(from, held.message);
+                if (!target) {
+                    throw new Error('the message does not say which queue it came from');
+                }
+                const { sender, mayDiscard } = await open(target);
+                await sender.sendMessages(toResend(held.raw as ServiceBusReceivedMessage, mayDiscard, edits));
+            },
+            close: async () => {
+                await Promise.allSettled([...senders.values()].map(async opened => (await opened).sender.close()));
+            }
+        };
+    }
+
+    public async previewResend(from: EntityRef, messages: Message[]): Promise<ResendPreview> {
+        const counts = new Map<string, number>();
+        const warnings: string[] = [];
+        for (const message of messages) {
+            const target = targetOf(from, message);
+            if (target) {
+                counts.set(target, (counts.get(target) ?? 0) + 1);
+            }
+        }
+        const unknown = messages.length - [...counts.values()].reduce((sum, n) => sum + n, 0);
+        if (unknown > 0) {
+            warnings.push(`${unknown} messages do not say which queue they came from and will fail.`);
+        }
+        if (from.topicName) {
+            warnings.push(`Messages go to the topic "${from.topicName}", so every matching subscription receives a copy.`);
+        }
+        for (const target of counts.keys()) {
+            if ((await this.describeTarget(target)).mayDiscard) {
+                warnings.push(`"${target}" may discard messages with an ID it has seen, so each copy gets a new message ID. The old one is kept in ${ORIGINAL_ID}.`);
+            }
+        }
+        return { targets: [...counts].map(([name, count]) => ({ name, count })), warnings };
+    }
+
+    /**
+     * With duplicate detection a resend can be confirmed and then discarded. If the
+     * settings cannot be read, assume that it is on.
+     */
+    private async describeTarget(name: string): Promise<{ mayDiscard: boolean; sessions: boolean }> {
+        try {
+            const queue = await this.adminClient!.getQueue(name);
+            return { mayDiscard: queue.requiresDuplicateDetection, sessions: queue.requiresSession };
+        } catch {
+            try {
+                const topic = await this.adminClient!.getTopic(name);
+                return { mayDiscard: topic.requiresDuplicateDetection, sessions: false };
+            } catch {
+                return { mayDiscard: true, sessions: false };
+            }
         }
     }
 
@@ -388,7 +633,8 @@ export class AzureServiceBusProvider implements IMQProvider {
 
             // Create the message with full ASB system properties support
             const message: ServiceBusMessage = {
-                body: payload,
+                // A string would be sent as JSON, with quotes around it
+                body: Buffer.isBuffer(payload) ? payload : Buffer.from(payload, 'utf8'),
                 messageId: properties?.messageId || uuidv4(),
 
                 // Content properties
@@ -406,7 +652,7 @@ export class AzureServiceBusProvider implements IMQProvider {
                 partitionKey: properties?.partitionKey,
 
                 // Timing properties
-                timeToLive: properties?.timeToLive ? parseInt(properties.timeToLive) : undefined,
+                timeToLive: properties?.timeToLive ? parseInt(properties.timeToLive, 10) : undefined,
                 scheduledEnqueueTimeUtc: properties?.scheduledEnqueueTime ? new Date(properties.scheduledEnqueueTime) : undefined,
 
                 // Application properties (custom user properties)
@@ -427,16 +673,9 @@ export class AzureServiceBusProvider implements IMQProvider {
 
             this.log(`Successfully put message to queue: ${queueName} with messageId: ${message.messageId}`);
 
-            // Verify the message was sent by checking queue depth
-            try {
-                const runtimeProps = await this.adminClient!.getQueueRuntimeProperties(queueName);
-                this.log(`Queue ${queueName} after put: activeMessageCount=${runtimeProps.activeMessageCount}`);
-            } catch (error) {
-                this.log(`Warning: Could not verify queue depth after put: ${(error as Error).message}`);
-            }
         } catch (error) {
             this.log(`Error putting message: ${(error as Error).message}`, true);
-            throw error;
+            throw explain(error, 'sending needs the role "Azure Service Bus Data Sender", or a key with Send');
         }
     }
 
@@ -460,7 +699,8 @@ export class AzureServiceBusProvider implements IMQProvider {
 
             // Create the message with full ASB system properties support
             const message: ServiceBusMessage = {
-                body: payload,
+                // A string would be sent as JSON, with quotes around it
+                body: Buffer.isBuffer(payload) ? payload : Buffer.from(payload, 'utf8'),
                 messageId: properties?.messageId || uuidv4(),
 
                 // Content properties
@@ -478,7 +718,7 @@ export class AzureServiceBusProvider implements IMQProvider {
                 partitionKey: properties?.partitionKey,
 
                 // Timing properties
-                timeToLive: properties?.timeToLive ? parseInt(properties.timeToLive) : undefined,
+                timeToLive: properties?.timeToLive ? parseInt(properties.timeToLive, 10) : undefined,
                 scheduledEnqueueTimeUtc: properties?.scheduledEnqueueTime ? new Date(properties.scheduledEnqueueTime) : undefined,
 
                 // Application properties (custom user properties)
@@ -500,7 +740,7 @@ export class AzureServiceBusProvider implements IMQProvider {
             this.log(`Successfully published message to topic: ${topicName}`);
         } catch (error) {
             this.log(`Error publishing message: ${(error as Error).message}`, true);
-            throw error;
+            throw explain(error, 'sending needs the role "Azure Service Bus Data Sender", or a key with Send');
         }
     }
 
@@ -508,83 +748,31 @@ export class AzureServiceBusProvider implements IMQProvider {
      * List subscriptions for a topic
      * @param topicName Name of the topic
      */
-    public async listSubscriptions(topicName: string): Promise<import('./IMQProvider').SubscriptionInfo[]> {
+    public async listSubscriptions(topicName: string): Promise<SubscriptionInfo[]> {
         try {
             this.checkConnection();
             this.log(`Listing subscriptions for topic: ${topicName}`);
 
-            const subscriptions: import('./IMQProvider').SubscriptionInfo[] = [];
-
-            // Get all subscriptions for the topic
-            for await (const subProperties of this.adminClient!.listSubscriptions(topicName)) {
-                // Get runtime properties to get message count
-                let messageCount = 0;
-                let deadLetterMessageCount = 0;
-                try {
-                    const runtimeProps = await this.adminClient!.getSubscriptionRuntimeProperties(topicName, subProperties.subscriptionName);
-                    messageCount = runtimeProps.activeMessageCount || 0;
-                    deadLetterMessageCount = runtimeProps.deadLetterMessageCount || 0;
-                } catch (runtimeError) {
-                    this.log(`Warning: Could not get runtime properties for subscription ${subProperties.subscriptionName}: ${(runtimeError as Error).message}`);
+            const found: SubscriptionInfo[] = [];
+            try {
+                for await (const sub of this.adminClient!.listSubscriptionsRuntimeProperties(topicName)) {
+                    found.push({
+                        name: sub.subscriptionName,
+                        topicName,
+                        messageCount: sub.activeMessageCount,
+                        deadLetterMessageCount: sub.deadLetterMessageCount,
+                        status: 'Active',
+                        description: `${sub.activeMessageCount} messages`
+                    });
                 }
-
-                // Get subscription rules
-                const rules: import('./IMQProvider').SubscriptionRule[] = [];
-                try {
-                    for await (const rule of this.adminClient!.listRules(topicName, subProperties.subscriptionName)) {
-                        let filterType: 'sql' | 'correlation' | 'true' = 'true';
-                        let filter: string | undefined;
-
-                        if (rule.filter) {
-                            if ('sqlExpression' in rule.filter && rule.filter.sqlExpression) {
-                                filterType = 'sql';
-                                filter = rule.filter.sqlExpression;
-                            } else if ('correlationId' in rule.filter) {
-                                filterType = 'correlation';
-                                const corrFilter = rule.filter as any;
-                                const filterParts: string[] = [];
-                                if (corrFilter.correlationId) filterParts.push(`correlationId=${corrFilter.correlationId}`);
-                                if (corrFilter.messageId) filterParts.push(`messageId=${corrFilter.messageId}`);
-                                if (corrFilter.to) filterParts.push(`to=${corrFilter.to}`);
-                                if (corrFilter.replyTo) filterParts.push(`replyTo=${corrFilter.replyTo}`);
-                                if (corrFilter.subject) filterParts.push(`subject=${corrFilter.subject}`);
-                                if (corrFilter.sessionId) filterParts.push(`sessionId=${corrFilter.sessionId}`);
-                                if (corrFilter.contentType) filterParts.push(`contentType=${corrFilter.contentType}`);
-                                if (corrFilter.applicationProperties) {
-                                    for (const [key, value] of Object.entries(corrFilter.applicationProperties)) {
-                                        filterParts.push(`${key}=${value}`);
-                                    }
-                                }
-                                filter = filterParts.join(', ') || 'correlation filter';
-                            }
-                        }
-
-                        let action: string | undefined;
-                        if (rule.action && 'sqlExpression' in rule.action) {
-                            action = rule.action.sqlExpression;
-                        }
-
-                        rules.push({
-                            name: rule.name,
-                            filterType,
-                            filter,
-                            action
-                        });
-                    }
-                } catch (rulesError) {
-                    this.log(`Warning: Could not get rules for subscription ${subProperties.subscriptionName}: ${(rulesError as Error).message}`);
+            } catch (error) {
+                const known = this.knownSubscriptions().filter(([topic]) => topic === topicName);
+                if (!isDenied(error) || known.length === 0) {
+                    throw explain(error, LISTING);
                 }
-
-                subscriptions.push({
-                    name: subProperties.subscriptionName,
-                    topicName: topicName,
-                    messageCount,
-                    deadLetterMessageCount,
-                    status: subProperties.status || 'Active',
-                    description: subProperties.userMetadata || `${messageCount} messages`,
-                    rules
-                });
+                return known.map(([, name]) => ({ name, topicName, status: 'Active' }));
             }
+            const subscriptions = await Promise.all(found.map(async sub => ({ ...sub, rules: await this.readRules(topicName, sub.name) })));
 
             this.log(`Found ${subscriptions.length} subscriptions for topic: ${topicName}`);
             return subscriptions;
@@ -592,6 +780,28 @@ export class AzureServiceBusProvider implements IMQProvider {
             this.log(`Error listing subscriptions: ${(error as Error).message}`, true);
             throw error;
         }
+    }
+
+    private async readRules(topicName: string, subscriptionName: string): Promise<SubscriptionRule[]> {
+        const rules: SubscriptionRule[] = [];
+        try {
+            for await (const rule of this.adminClient!.listRules(topicName, subscriptionName)) {
+                const { sqlExpression, applicationProperties, ...fields } = (rule.filter ?? {}) as Record<string, any>;
+                const sql = sqlExpression as string | undefined;
+                const parts = Object.entries({ ...fields, ...applicationProperties })
+                    .filter(([, value]) => value !== undefined && value !== '' && typeof value !== 'object')
+                    .map(([name, value]) => `${name}=${value}`);
+                rules.push({
+                    name: rule.name,
+                    filterType: sql ? 'sql' : parts.length > 0 ? 'correlation' : 'true',
+                    filter: sql ?? (parts.join(', ') || undefined),
+                    action: (rule.action as Record<string, any> | undefined)?.sqlExpression
+                });
+            }
+        } catch (error) {
+            this.log(`Could not read the rules of ${topicName}/${subscriptionName}: ${(error as Error).message}`);
+        }
+        return rules;
     }
 
     /**
@@ -620,108 +830,7 @@ export class AzureServiceBusProvider implements IMQProvider {
      * @param options Options for browsing
      */
     public async browseSubscriptionMessages(topicName: string, subscriptionName: string, options?: BrowseOptions): Promise<Message[]> {
-        try {
-            this.checkConnection();
-            this.log(`Browsing messages in subscription: ${topicName}/${subscriptionName}`);
-
-            const limit = options?.limit || 10;
-
-            // Get a receiver for the subscription
-            const receiver = this.serviceBusClient!.createReceiver(topicName, subscriptionName, { receiveMode: 'peekLock' });
-
-            // Peek messages from the subscription
-            // Always start from sequence number 0 to ensure we get messages from the beginning
-            const sbMessages = await receiver.peekMessages(limit, { fromSequenceNumber: Long.fromNumber(0) });
-
-            // Convert to our Message format (reusing the same logic as browseMessages)
-            const messages: Message[] = sbMessages.map(sbMessage => {
-                const messageId = sbMessage.messageId || uuidv4();
-                const correlationId = sbMessage.correlationId;
-                const timestamp = sbMessage.enqueuedTimeUtc;
-
-                // Get payload
-                let payload: string | Buffer;
-                if (typeof sbMessage.body === 'string') {
-                    payload = sbMessage.body;
-                } else if (Buffer.isBuffer(sbMessage.body)) {
-                    payload = sbMessage.body;
-                } else if (sbMessage.body !== undefined && sbMessage.body !== null) {
-                    payload = JSON.stringify(sbMessage.body);
-                } else {
-                    payload = '';
-                }
-
-                // Calculate message size
-                let messageSize: number | undefined;
-                if (typeof payload === 'string') {
-                    messageSize = Buffer.byteLength(payload, 'utf8');
-                } else if (Buffer.isBuffer(payload)) {
-                    messageSize = payload.length;
-                }
-
-                // Create message properties with all ASB system properties
-                const properties: MessageProperties = {
-                    // Content properties
-                    contentType: sbMessage.contentType,
-                    subject: sbMessage.subject,
-
-                    // Routing properties
-                    to: sbMessage.to,
-                    replyTo: sbMessage.replyTo,
-                    replyToSessionId: sbMessage.replyToSessionId,
-
-                    // Session and partition properties
-                    sessionId: sbMessage.sessionId,
-                    partitionKey: sbMessage.partitionKey,
-
-                    // Timing properties
-                    timeToLive: sbMessage.timeToLive ? `${sbMessage.timeToLive} ms` : undefined,
-                    enqueuedTime: sbMessage.enqueuedTimeUtc,
-                    expiresAt: sbMessage.expiresAtUtc,
-                    scheduledEnqueueTime: sbMessage.scheduledEnqueueTimeUtc,
-
-                    // Delivery properties
-                    deliveryCount: sbMessage.deliveryCount,
-                    sequenceNumber: sbMessage.sequenceNumber?.toString(),
-                    enqueuedSequenceNumber: sbMessage.enqueuedSequenceNumber?.toString(),
-                    lockToken: sbMessage.lockToken,
-                    lockedUntil: sbMessage.lockedUntilUtc,
-
-                    // State properties
-                    state: sbMessage.state,
-                    deadLetterSource: sbMessage.deadLetterSource,
-                    deadLetterReason: sbMessage.deadLetterReason,
-                    deadLetterErrorDescription: sbMessage.deadLetterErrorDescription,
-
-                    // Size
-                    messageSize: messageSize ? `${messageSize} bytes` : undefined,
-
-                    // Subscription info
-                    topicName: topicName,
-                    subscriptionName: subscriptionName,
-
-                    // Application properties
-                    applicationProperties: sbMessage.applicationProperties
-                };
-
-                return {
-                    id: messageId,
-                    correlationId: correlationId ? String(correlationId) : undefined,
-                    timestamp,
-                    payload,
-                    properties
-                };
-            });
-
-            // Close the receiver
-            await receiver.close();
-
-            this.log(`Retrieved ${messages.length} messages from subscription: ${topicName}/${subscriptionName}`);
-            return messages;
-        } catch (error) {
-            this.log(`Error browsing subscription messages: ${(error as Error).message}`, true);
-            throw error;
-        }
+        return this.browseFrom({ kind: 'subscription', topicName, name: subscriptionName }, options);
     }
 
     /**
@@ -749,9 +858,6 @@ export class AzureServiceBusProvider implements IMQProvider {
             // Close the receiver
             await receiver.close();
 
-            // Clear the message cache for this queue
-            this.messageCache.delete(queueName);
-
             this.log(`Successfully cleared queue: ${queueName}, removed ${messagesReceived} messages`);
         } catch (error) {
             this.log(`Error clearing queue: ${(error as Error).message}`, true);
@@ -759,109 +865,102 @@ export class AzureServiceBusProvider implements IMQProvider {
         }
     }
 
-    /**
-     * Delete a specific message from a queue
-     * @param queueName Name of the queue
-     * @param messageId ID of the message to delete
-     */
+    /** Delete one message, given its key. */
     public async deleteMessage(queueName: string, messageId: string): Promise<void> {
+        await this.deleteMessages(queueName, [messageId]);
+    }
+
+    /** Service Bus cannot delete by sequence number, so see openSettlement. */
+    public async deleteMessages(queueName: string, messageIds: string[]): Promise<void> {
         try {
             this.checkConnection();
-            this.log(`Deleting message ${messageId} from queue: ${queueName}`);
-
-            // Check if the message is in our cache
-            const queueCache = this.messageCache.get(queueName);
-            if (!queueCache || !queueCache.has(messageId)) {
-                throw new Error(`Message ${messageId} not found in cache for queue ${queueName}`);
-            }
-
-            const message = queueCache.get(messageId)!;
-
-            // Get the sequence number from our cached message - this is the reliable identifier in ASB
-            const sequenceNumber = message.properties.sequenceNumber;
-            if (!sequenceNumber) {
-                throw new Error(`Message ${messageId} does not have a sequence number - cannot delete`);
-            }
-
-            this.log(`Using sequence number ${sequenceNumber} to delete message`);
-
-            // Get a receiver for the queue
-            const receiver = this.serviceBusClient!.createReceiver(queueName, { receiveMode: 'peekLock' });
-
-            try {
-                // Receive a single message and check if it's the one we want
-                // We'll receive messages one at a time and abandon those that don't match
-                let found = false;
-                let attempts = 0;
-                const maxAttempts = 100; // Safety limit to prevent infinite loops
-
-                while (!found && attempts < maxAttempts) {
-                    attempts++;
-
-                    // Receive one message at a time
-                    const receivedMessages = await receiver.receiveMessages(1, { maxWaitTimeInMs: 2000 });
-
-                    if (receivedMessages.length === 0) {
-                        // No more messages in the queue
-                        this.log(`No more messages available, message ${messageId} not found after ${attempts} attempts`, true);
-                        break;
-                    }
-
-                    const receivedMessage = receivedMessages[0];
-
-                    // Check if this is the message we're looking for using sequence number
-                    if (receivedMessage.sequenceNumber?.toString() === sequenceNumber) {
-                        // This is the message we want to delete
-                        await receiver.completeMessage(receivedMessage);
-                        found = true;
-                        this.log(`Successfully deleted message ${messageId} (sequence: ${sequenceNumber}) from queue: ${queueName}`);
-                    } else {
-                        // Not the message we're looking for - abandon it so it goes back to the queue
-                        await receiver.abandonMessage(receivedMessage);
-                        this.log(`Abandoned message with sequence ${receivedMessage.sequenceNumber}, looking for ${sequenceNumber}`);
-                    }
-                }
-
-                if (!found) {
-                    throw new Error(`Message ${messageId} (sequence: ${sequenceNumber}) not found in queue after ${attempts} attempts`);
-                }
-            } finally {
-                // Always close the receiver
-                await receiver.close();
-            }
-
-            // Remove the message from our cache
-            queueCache.delete(messageId);
+            await deleteByKeys(this, { kind: 'queue', name: queueName }, messageIds);
         } catch (error) {
-            this.log(`Error deleting message: ${(error as Error).message}`, true);
+            this.log(`Error deleting messages: ${(error as Error).message}`, true);
             throw error;
         }
     }
 
     /**
-     * Delete multiple messages from a queue
-     * @param queueName Name of the queue
-     * @param messageIds Array of message IDs to delete
+     * Peek first, which changes nothing, to see which messages a delete must read.
+     * Refuses the delete if it would push another message over its delivery limit.
+     * @param reasons Filled with why selected messages cannot be deleted
+     * @returns How many messages have to be received to reach the last selected one
      */
-    public async deleteMessages(queueName: string, messageIds: string[]): Promise<void> {
-        try {
-            this.checkConnection();
-            this.log(`Deleting ${messageIds.length} messages from queue: ${queueName}`);
+    private async checkDeleteIsSafe(receiver: ServiceBusReceiver, ref: EntityRef, keys: string[], reasons: Map<string, string>): Promise<number> {
+        const wanted = new Map(keys.filter(key => key.startsWith('seq:')).map(key => [key.slice('seq:'.length), key]));
+        keys.filter(key => !key.startsWith('seq:')).forEach(key => reasons.set(key, 'message has not been browsed'));
+        const located = new Set<string>();
+        let atRisk = 0;
+        let pendingAtRisk = 0;
+        let active = 0;
+        let messagesToRead = 0;
+        let from = Long.fromNumber(0);
 
-            // Delete each message individually
-            for (const messageId of messageIds) {
-                try {
-                    await this.deleteMessage(queueName, messageId);
-                } catch (error) {
-                    this.log(`Error deleting message ${messageId}: ${(error as Error).message}`, true);
+        let maxDeliveryCount: number | undefined;
+        let sessions = false;
+        try {
+            ({ maxDeliveryCount, requiresSession: sessions } = ref.topicName
+                ? await this.adminClient!.getSubscription(ref.topicName, ref.name)
+                : await this.adminClient!.getQueue(ref.name));
+        } catch (error) {
+            this.log(`Could not read the maximum delivery count: ${(error as Error).message}`);
+        }
+        if (sessions) {
+            throw new Error(`${pathOf(ref)} uses sessions, which are not supported yet. Its dead letters still work.`);
+        }
+
+        while (located.size < wanted.size && active < MAX_DELETE_SCAN) {
+            const page = await receiver.peekMessages(100, { fromSequenceNumber: from });
+            if (page.length === 0) {
+                break;
+            }
+            for (const message of page) {
+                const sequenceNumber = message.sequenceNumber!.toString();
+                const isWanted = wanted.has(sequenceNumber);
+                if (isWanted) {
+                    located.add(sequenceNumber);
+                }
+                if (message.state && message.state !== 'active') {
+                    if (isWanted) {
+                        reasons.set(wanted.get(sequenceNumber)!, `${message.state} messages cannot be deleted here`);
+                        wanted.delete(sequenceNumber);
+                        located.delete(sequenceNumber);
+                    }
+                    continue;
+                }
+                active++;
+                if (isWanted) {
+                    messagesToRead = active;
+                    atRisk = pendingAtRisk;
+                } else if (maxDeliveryCount === undefined || (message.deliveryCount || 0) + 1 >= maxDeliveryCount) {
+                    pendingAtRisk++;
                 }
             }
-
-            this.log(`Completed deletion of messages from queue: ${queueName}`);
-        } catch (error) {
-            this.log(`Error deleting messages: ${(error as Error).message}`, true);
-            throw error;
+            from = page[page.length - 1].sequenceNumber!.add(1);
         }
+
+        for (const [sequenceNumber, id] of [...wanted]) {
+            if (!located.has(sequenceNumber)) {
+                const reason = active >= MAX_DELETE_SCAN ? `not found in the first ${MAX_DELETE_SCAN} messages` : NOT_FOUND;
+                reasons.set(id, reason);
+                wanted.delete(sequenceNumber);
+            }
+        }
+
+        if (atRisk > 0 && maxDeliveryCount === undefined) {
+            throw new Error(
+                `Nothing was deleted. The delivery limit of ${pathOf(ref)} could not be read, ` +
+                `so reading past the ${atRisk} message(s) in front could move them to the dead-letter queue.`
+            );
+        }
+        if (atRisk > 0) {
+            throw new Error(
+                `Nothing was deleted. ${atRisk} other message(s) in front are one delivery from the limit of ${maxDeliveryCount}, ` +
+                'and reading past them would move them to the dead-letter queue.'
+            );
+        }
+        return messagesToRead;
     }
 
     /**
@@ -874,12 +973,16 @@ export class AzureServiceBusProvider implements IMQProvider {
             this.log(`Getting properties for queue: ${queueName}`);
 
             // Get queue properties from Azure Service Bus
-            const queueProperties = await this.adminClient!.getQueue(queueName);
+            const [queueProperties, runtime] = await Promise.all([
+                this.adminClient!.getQueue(queueName), this.adminClient!.getQueueRuntimeProperties(queueName)
+            ]);
 
             // Convert to our QueueProperties format
             const properties: QueueProperties = {
                 name: queueProperties.name,
-                depth: 0, // Azure Service Bus doesn't provide a direct way to get message count in the properties
+                depth: runtime.activeMessageCount,
+                deadLetterMessages: runtime.deadLetterMessageCount,
+                scheduledMessages: runtime.scheduledMessageCount,
                 description: queueProperties.userMetadata || `Azure Service Bus Queue: ${queueProperties.name}`,
                 maxSizeInMegabytes: queueProperties.maxSizeInMegabytes,
                 lockDuration: queueProperties.lockDuration?.toString(),

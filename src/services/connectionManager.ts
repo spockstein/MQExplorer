@@ -1,14 +1,29 @@
 import * as vscode from 'vscode';
 import * as crypto from 'crypto';
 import { EventEmitter } from 'events';
-import { ConnectionProfile, IBMMQConnectionProfile, RabbitMQConnectionProfile, KafkaConnectionProfile, ActiveMQConnectionProfile, AzureServiceBusConnectionProfile, AWSSQSConnectionProfile } from '../models/connectionProfile';
-// import { IBMMQProvider } from '../providers/IBMMQProvider.simple';
-import { RabbitMQProvider } from '../providers/RabbitMQProvider';
-import { KafkaProvider } from '../providers/KafkaProvider';
-import { ActiveMQProvider } from '../providers/ActiveMQProvider';
-import { AzureServiceBusProvider } from '../providers/AzureServiceBusProvider';
-import { AWSSQSProvider } from '../providers/AWSSQSProvider';
-import { IMQProvider } from '../providers/IMQProvider';
+import { ConnectionProfile } from '../models/connectionProfile';
+import type { IMQProvider } from '../providers/IMQProvider';
+import { allSecretKeys, joinSecrets, RequiredSecret, requiredSecrets, splitSecrets } from '../core/profileSecrets';
+import { migrateProfile, PROFILE_VERSION } from '../core/profileMigration';
+import type { SafetyGuard } from './safetyGuard';
+import { getSetting } from '../settings';
+
+const PROFILES_KEY = 'mqexplorer.connectionProfiles';
+const BACKUP_KEY = 'mqexplorer.connectionProfiles.backup';
+const VERSION_KEY = 'mqexplorer.profileVersion';
+
+/** Each broker library loads on the first connect, so activation stays fast. */
+export function createProvider(providerType: string): IMQProvider {
+    switch (providerType) {
+        case 'ibmmq': return new (require('../providers/IBMMQProviderWrapper').IBMMQProviderWrapper)();
+        case 'rabbitmq': return new (require('../providers/RabbitMQProvider').RabbitMQProvider)();
+        case 'kafka': return new (require('../providers/KafkaProvider').KafkaProvider)();
+        case 'activemq': return new (require('../providers/ActiveMQProvider').ActiveMQProvider)();
+        case 'azureservicebus': return new (require('../providers/AzureServiceBusProvider').AzureServiceBusProvider)();
+        case 'awssqs': return new (require('../providers/AWSSQSProvider').AWSSQSProvider)();
+        default: throw new Error(`Unsupported provider type: ${providerType}`);
+    }
+}
 
 /**
  * Manages connection profiles and active connections
@@ -18,13 +33,18 @@ export class ConnectionManager {
     private context: vscode.ExtensionContext;
     private activeConnections: Map<string, IMQProvider> = new Map();
     private outputChannel: vscode.OutputChannel;
+    private profileUpgrade: Promise<void> | undefined;
+    private guard: SafetyGuard | undefined;
 
     // Event emitter for queue depth changes
-    private eventEmitter: EventEmitter = new EventEmitter();
+    private eventEmitter: EventEmitter = new EventEmitter().setMaxListeners(0);
 
     // Event names
     public static readonly QUEUE_DEPTH_CHANGED = 'queueDepthChanged';
     public static readonly QUEUE_UPDATED = 'queueUpdated';
+    public static readonly CONNECTIONS_CHANGED = 'connectionsChanged';
+    /** A profile was locked, unlocked, tagged, connected or disconnected. */
+    public static readonly ACCESS_CHANGED = 'accessChanged';
 
     // Private constructor for singleton pattern
     private constructor(context: vscode.ExtensionContext) {
@@ -39,6 +59,16 @@ export class ConnectionManager {
      */
     public on(event: string, listener: (...args: any[]) => void): void {
         this.eventEmitter.on(event, listener);
+    }
+
+    public off(event: string, listener: (...args: any[]) => void): void {
+        this.eventEmitter.off(event, listener);
+    }
+
+    /** True if the profile is read-only and not unlocked now. */
+    public isLocked(profileId: string): boolean {
+        const profile = this.getStoredProfile(profileId);
+        return !!profile && this.guard?.isLocked(profile) !== false;
     }
 
     /**
@@ -61,6 +91,23 @@ export class ConnectionManager {
     }
 
     /**
+     * Must be set before connecting: without a guard no provider is handed out
+     */
+    public setGuard(guard: SafetyGuard): void {
+        this.guard = guard;
+    }
+
+    /** The profile as stored, without waiting. Undefined if it was deleted. */
+    public getStoredProfile(profileId: string): ConnectionProfile | undefined {
+        return this.context.workspaceState.get<ConnectionProfile[]>(PROFILES_KEY, []).find(p => p.id === profileId);
+    }
+
+    /** The profile with its secrets, for connecting. Never store or show the result. */
+    public withSecrets(profile: ConnectionProfile): Promise<ConnectionProfile> {
+        return joinSecrets(profile, key => this.context.secrets.get(key));
+    }
+
+    /**
      * Save a connection profile
      */
     public async saveConnectionProfile(profile: ConnectionProfile): Promise<void> {
@@ -72,145 +119,26 @@ export class ConnectionManager {
                 profile.id = crypto.randomUUID();
             }
 
+            // Take the secrets out first, so they are never written to workspace storage
+            const { profile: cleanProfile, secrets } = splitSecrets(profile);
+            await this.storeSecrets(profile, secrets);
+
             // Get existing profiles
-            const profiles = await this.getConnectionProfiles();
+            const profiles = [...await this.getConnectionProfiles()];
 
             // Check if profile with same ID already exists
             const existingIndex = profiles.findIndex(p => p.id === profile.id);
 
             if (existingIndex >= 0) {
                 // Update existing profile
-                profiles[existingIndex] = profile;
+                profiles[existingIndex] = cleanProfile;
             } else {
                 // Add new profile
-                profiles.push(profile);
+                profiles.push(cleanProfile);
             }
 
             // Save profiles to workspace state
-            await this.context.workspaceState.update('mqexplorer.connectionProfiles', profiles);
-
-            // Handle passwords based on provider type
-            switch (profile.providerType) {
-                case 'ibmmq':
-                    // If this is an IBM MQ profile with a password, save it securely
-                    if ((profile as IBMMQConnectionProfile).connectionParams.password) {
-                        const password = (profile as IBMMQConnectionProfile).connectionParams.password;
-                        if (password) {
-                            await this.context.secrets.store(`mqexplorer.password.${profile.id}`, password);
-                        }
-
-                        // Remove password from the profile object before storing
-                        delete (profile as IBMMQConnectionProfile).connectionParams.password;
-                    }
-                    break;
-
-                case 'rabbitmq':
-                    // If this is a RabbitMQ profile with a password, save it securely
-                    if ((profile as RabbitMQConnectionProfile).connectionParams.password) {
-                        const password = (profile as RabbitMQConnectionProfile).connectionParams.password;
-                        if (password) {
-                            await this.context.secrets.store(`mqexplorer.password.${profile.id}`, password);
-                        }
-
-                        // Remove password from the profile object before storing
-                        delete (profile as RabbitMQConnectionProfile).connectionParams.password;
-                    }
-
-                    // If TLS is enabled and there's a passphrase, save it securely
-                    if ((profile as RabbitMQConnectionProfile).connectionParams.useTLS &&
-                        (profile as RabbitMQConnectionProfile).connectionParams.tlsOptions &&
-                        (profile as RabbitMQConnectionProfile).connectionParams.tlsOptions!.passphrase) {
-                        const passphrase = (profile as RabbitMQConnectionProfile).connectionParams.tlsOptions!.passphrase;
-                        if (passphrase) {
-                            await this.context.secrets.store(`mqexplorer.tlspassphrase.${profile.id}`, passphrase);
-                        }
-
-                        // Remove passphrase from the profile object before storing
-                        if ((profile as RabbitMQConnectionProfile).connectionParams.tlsOptions) {
-                            delete (profile as RabbitMQConnectionProfile).connectionParams.tlsOptions!.passphrase;
-                        }
-                    }
-                    break;
-
-                case 'kafka':
-                    // If this is a Kafka profile with SASL authentication, save the password securely
-                    if ((profile as KafkaConnectionProfile).connectionParams.sasl &&
-                        (profile as KafkaConnectionProfile).connectionParams.sasl!.password) {
-                        const password = (profile as KafkaConnectionProfile).connectionParams.sasl!.password;
-                        if (password) {
-                            await this.context.secrets.store(`mqexplorer.password.${profile.id}`, password);
-                        }
-
-                        // Remove password from the profile object before storing
-                        if ((profile as KafkaConnectionProfile).connectionParams.sasl) {
-                            // Set to empty string instead of using delete
-                            (profile as KafkaConnectionProfile).connectionParams.sasl!.password = '';
-                        }
-                    }
-                    break;
-
-                case 'activemq':
-                    // If this is an ActiveMQ profile with a passcode, save it securely
-                    if ((profile as ActiveMQConnectionProfile).connectionParams.connectHeaders &&
-                        (profile as ActiveMQConnectionProfile).connectionParams.connectHeaders!.passcode) {
-                        const passcode = (profile as ActiveMQConnectionProfile).connectionParams.connectHeaders!.passcode;
-                        if (passcode) {
-                            await this.context.secrets.store(`mqexplorer.password.${profile.id}`, passcode);
-                        }
-
-                        // Remove passcode from the profile object before storing
-                        if ((profile as ActiveMQConnectionProfile).connectionParams.connectHeaders) {
-                            // Use delete instead of setting to undefined to avoid type issues
-                            delete (profile as ActiveMQConnectionProfile).connectionParams.connectHeaders!.passcode;
-                        }
-                    }
-                    break;
-
-                case 'azureservicebus':
-                    // If this is an Azure Service Bus profile with a connection string, save it securely
-                    if ((profile as AzureServiceBusConnectionProfile).connectionParams.connectionString) {
-                        const connectionString = (profile as AzureServiceBusConnectionProfile).connectionParams.connectionString;
-                        if (connectionString) {
-                            await this.context.secrets.store(`mqexplorer.connectionstring.${profile.id}`, connectionString);
-                        }
-
-                        // Remove connection string from the profile object before storing
-                        delete (profile as AzureServiceBusConnectionProfile).connectionParams.connectionString;
-                    }
-
-                    // If this is an Azure Service Bus profile with AAD credentials, save the client secret securely
-                    if ((profile as AzureServiceBusConnectionProfile).connectionParams.credential &&
-                        (profile as AzureServiceBusConnectionProfile).connectionParams.credential!.clientSecret) {
-                        const clientSecret = (profile as AzureServiceBusConnectionProfile).connectionParams.credential!.clientSecret;
-                        if (clientSecret) {
-                            await this.context.secrets.store(`mqexplorer.clientsecret.${profile.id}`, clientSecret);
-                        }
-
-                        // Remove client secret from the profile object before storing
-                        if ((profile as AzureServiceBusConnectionProfile).connectionParams.credential) {
-                            // Use delete instead of setting to undefined to avoid type issues
-                            delete (profile as AzureServiceBusConnectionProfile).connectionParams.credential!.clientSecret;
-                        }
-                    }
-                    break;
-
-                case 'awssqs':
-                    // If this is an AWS SQS profile with credentials, save the secret access key securely
-                    if ((profile as AWSSQSConnectionProfile).connectionParams.credentials &&
-                        (profile as AWSSQSConnectionProfile).connectionParams.credentials!.secretAccessKey) {
-                        const secretAccessKey = (profile as AWSSQSConnectionProfile).connectionParams.credentials!.secretAccessKey;
-                        if (secretAccessKey) {
-                            await this.context.secrets.store(`mqexplorer.secretaccesskey.${profile.id}`, secretAccessKey);
-                        }
-
-                        // Remove secret access key from the profile object before storing
-                        if ((profile as AWSSQSConnectionProfile).connectionParams.credentials) {
-                            // Set to empty string instead of using delete
-                            (profile as AWSSQSConnectionProfile).connectionParams.credentials!.secretAccessKey = '';
-                        }
-                    }
-                    break;
-            }
+            await this.context.workspaceState.update(PROFILES_KEY, profiles);
 
             this.log(`Connection profile saved: ${profile.name}`);
         } catch (error) {
@@ -223,8 +151,86 @@ export class ConnectionManager {
      * Get all saved connection profiles
      */
     public async getConnectionProfiles(): Promise<ConnectionProfile[]> {
-        const profiles = this.context.workspaceState.get<ConnectionProfile[]>('mqexplorer.connectionProfiles', []);
+        // Retried on the next call if it fails
+        this.profileUpgrade ??= this.upgradeProfiles().catch(error => {
+            this.profileUpgrade = undefined;
+            this.log(`Could not update the stored profiles: ${(error as Error).message}`, true);
+        });
+        await this.profileUpgrade;
+
+        const profiles = this.context.workspaceState.get<ConnectionProfile[]>(PROFILES_KEY, []);
         return profiles;
+    }
+
+    /**
+     * Runs once per window and is safe to repeat. Moves secrets left behind by
+     * versions before 0.5.19, then brings older profiles up to date. A value
+     * already in secret storage is newer, so it wins.
+     */
+    private async upgradeProfiles(): Promise<void> {
+        const state = this.context.workspaceState;
+        const stored = state.get<ConnectionProfile[]>(PROFILES_KEY, []);
+        const split = stored.map(profile => splitSecrets(profile));
+
+        for (const { key, value } of split.flatMap(entry => entry.secrets)) {
+            if (!await this.context.secrets.get(key)) {
+                await this.context.secrets.store(key, value);
+            }
+        }
+
+        let profiles = split.map(entry => entry.profile);
+        const upgrade = state.get<number>(VERSION_KEY, 0) < PROFILE_VERSION;
+        if (upgrade && profiles.length > 0) {
+            await state.update(BACKUP_KEY, profiles);
+            profiles = profiles.map(profile => {
+                try {
+                    return migrateProfile(profile);
+                } catch (error) {
+                    this.log(`Profile "${profile.name}" was left as it was: ${(error as Error).message}`, true);
+                    return profile;
+                }
+            });
+        }
+
+        // Always rewrite: older versions changed the profile in memory only after
+        // saving it, so the file can hold a secret that is not visible here
+        if (profiles.length > 0) {
+            await state.update(PROFILES_KEY, profiles);
+        }
+        if (upgrade) {
+            await state.update(VERSION_KEY, PROFILE_VERSION);
+        }
+    }
+
+    /** Secrets this profile needs to connect that are not stored, for asking after an import. */
+    public async missingSecrets(profile: ConnectionProfile): Promise<RequiredSecret[]> {
+        const missing: RequiredSecret[] = [];
+        for (const secret of requiredSecrets(profile)) {
+            if (!await this.context.secrets.get(secret.key)) {
+                missing.push(secret);
+            }
+        }
+        return missing;
+    }
+
+    public async storeSecret(secret: RequiredSecret, value: string): Promise<void> {
+        await this.context.secrets.store(secret.key, value);
+    }
+
+    /**
+     * Put a profile's secrets in secret storage
+     */
+    private async storeSecrets(profile: ConnectionProfile, secrets: Array<{ key: string; value: string }>): Promise<void> {
+        for (const { key, value } of secrets) {
+            await this.context.secrets.store(key, value);
+        }
+
+        // New AWS keys without a session token replace temporary ones, so the
+        // old token must not be used with them
+        const sessionKey = `mqexplorer.sessiontoken.${profile.id}`;
+        if (secrets.some(s => s.key.startsWith('mqexplorer.secretaccesskey.')) && !secrets.some(s => s.key === sessionKey)) {
+            await this.context.secrets.delete(sessionKey);
+        }
     }
 
     /**
@@ -241,10 +247,12 @@ export class ConnectionManager {
             const updatedProfiles = profiles.filter(p => p.id !== profileId);
 
             // Save updated profiles to workspace state
-            await this.context.workspaceState.update('mqexplorer.connectionProfiles', updatedProfiles);
+            await this.context.workspaceState.update(PROFILES_KEY, updatedProfiles);
 
             // Delete any stored secrets for this profile
-            await this.context.secrets.delete(`mqexplorer.password.${profileId}`);
+            for (const key of allSecretKeys(profileId)) {
+                await this.context.secrets.delete(key);
+            }
 
             // If there's an active connection for this profile, disconnect it
             if (this.activeConnections.has(profileId)) {
@@ -279,185 +287,47 @@ export class ConnectionManager {
                 throw new Error(`Connection profile not found: ${profileId}`);
             }
 
-            // Create provider based on profile type
-            let provider: IMQProvider;
-
-            switch (profile.providerType) {
-                case 'ibmmq':
-                    const { IBMMQProviderWrapper } = require('../providers/IBMMQProviderWrapper');
-                    provider = new IBMMQProviderWrapper();
-
-                    // Set connection manager reference for event emission
-                    if ('setConnectionManager' in provider) {
-                        (provider as any).setConnectionManager(this);
-                    }
-
-                    // Get the password from secure storage if needed
-                    const ibmProfile = profile as IBMMQConnectionProfile;
-                    const password = await this.context.secrets.get(`mqexplorer.password.${profile.id}`);
-
-                    // Create a copy of the connection params with the password
-                    const connectionParams = {
-                        ...ibmProfile.connectionParams,
-                        password
-                    };
-
-                    // Connect to IBM MQ
-                    await provider.connect(connectionParams, this.context);
-                    break;
-
-                case 'rabbitmq':
-                    provider = new RabbitMQProvider();
-
-                    // Get the password from secure storage if needed
-                    const rabbitProfile = profile as RabbitMQConnectionProfile;
-                    const rabbitPassword = await this.context.secrets.get(`mqexplorer.password.${profile.id}`);
-
-                    // Create a copy of the connection params with the password
-                    const rabbitConnectionParams = {
-                        ...rabbitProfile.connectionParams,
-                        password: rabbitPassword
-                    };
-
-                    // If TLS is enabled, get the passphrase from secure storage if needed
-                    if (rabbitConnectionParams.useTLS && rabbitConnectionParams.tlsOptions) {
-                        const passphrase = await this.context.secrets.get(`mqexplorer.tlspassphrase.${profile.id}`);
-                        if (passphrase) {
-                            rabbitConnectionParams.tlsOptions = {
-                                ...rabbitConnectionParams.tlsOptions,
-                                passphrase
-                            };
-                        }
-                    }
-
-                    // Connect to RabbitMQ
-                    await provider.connect(rabbitConnectionParams, this.context);
-                    break;
-
-                case 'kafka':
-                    provider = new KafkaProvider();
-
-                    // Get the Kafka profile
-                    const kafkaProfile = profile as KafkaConnectionProfile;
-
-                    // Create a copy of the connection params
-                    const kafkaConnectionParams = {
-                        ...kafkaProfile.connectionParams
-                    };
-
-                    // If SASL is enabled, get the password from secure storage
-                    if (kafkaConnectionParams.sasl) {
-                        const kafkaPassword = await this.context.secrets.get(`mqexplorer.password.${profile.id}`);
-                        if (kafkaPassword) {
-                            kafkaConnectionParams.sasl = {
-                                ...kafkaConnectionParams.sasl,
-                                password: kafkaPassword
-                            };
-                        }
-                    }
-
-                    // Connect to Kafka
-                    await provider.connect(kafkaConnectionParams, this.context);
-                    break;
-
-                case 'activemq':
-                    provider = new ActiveMQProvider();
-
-                    // Get the ActiveMQ profile
-                    const activeMQProfile = profile as ActiveMQConnectionProfile;
-
-                    // Create a copy of the connection params
-                    const activeMQConnectionParams = {
-                        ...activeMQProfile.connectionParams
-                    };
-
-                    // If connect headers are provided and we need to get the passcode
-                    if (activeMQConnectionParams.connectHeaders) {
-                        const passcode = await this.context.secrets.get(`mqexplorer.password.${profile.id}`);
-                        if (passcode) {
-                            activeMQConnectionParams.connectHeaders = {
-                                ...activeMQConnectionParams.connectHeaders,
-                                passcode
-                            };
-                        }
-                    }
-
-                    // Connect to ActiveMQ
-                    await provider.connect(activeMQConnectionParams, this.context);
-                    break;
-
-                case 'azureservicebus':
-                    provider = new AzureServiceBusProvider();
-
-                    // Get the Azure Service Bus profile
-                    const azureProfile = profile as AzureServiceBusConnectionProfile;
-
-                    // Create a copy of the connection params
-                    const azureConnectionParams = {
-                        ...azureProfile.connectionParams
-                    };
-
-                    // If using connection string, get it from secure storage
-                    const connectionString = await this.context.secrets.get(`mqexplorer.connectionstring.${profile.id}`);
-                    if (connectionString) {
-                        azureConnectionParams.connectionString = connectionString;
-                    }
-
-                    // If using AAD credentials, get the client secret from secure storage
-                    if (azureConnectionParams.useAadAuth && azureConnectionParams.credential) {
-                        const clientSecret = await this.context.secrets.get(`mqexplorer.clientsecret.${profile.id}`);
-                        if (clientSecret) {
-                            azureConnectionParams.credential = {
-                                ...azureConnectionParams.credential,
-                                clientSecret
-                            };
-                        }
-                    }
-
-                    // Connect to Azure Service Bus
-                    await provider.connect(azureConnectionParams, this.context);
-                    break;
-
-                case 'awssqs':
-                    provider = new AWSSQSProvider();
-
-                    // Get the AWS SQS profile
-                    const awsProfile = profile as AWSSQSConnectionProfile;
-
-                    // Create a copy of the connection params
-                    const awsConnectionParams = {
-                        ...awsProfile.connectionParams
-                    };
-
-                    // If using credentials, get the secret access key from secure storage
-                    if (awsConnectionParams.credentials) {
-                        const secretAccessKey = await this.context.secrets.get(`mqexplorer.secretaccesskey.${profile.id}`);
-                        if (secretAccessKey) {
-                            awsConnectionParams.credentials = {
-                                ...awsConnectionParams.credentials,
-                                secretAccessKey
-                            };
-                        }
-                    }
-
-                    // Connect to AWS SQS
-                    await provider.connect(awsConnectionParams, this.context);
-                    break;
-
-                // Add cases for other provider types here
-
-                default:
-                    throw new Error(`Unsupported provider type: ${profile.providerType}`);
+            if (!this.guard) {
+                throw new Error('MQ Explorer is still starting. Try again in a moment.');
             }
 
+            const provider = createProvider(profile.providerType);
+            // Lets IBM MQ report queue changes
+            (provider as any).setConnectionManager?.(this);
+
+            const { connectionParams } = await this.withSecrets(profile);
+            await this.connectInTime(provider, connectionParams);
+
+            // Only the guarded provider leaves this class, so nothing can skip the checks
+            const guarded = this.guard.wrap(provider, () => this.getStoredProfile(profileId) ?? profile);
+
             // Store the active connection
-            this.activeConnections.set(profileId, provider);
+            this.activeConnections.set(profileId, guarded);
+            this.emit(ConnectionManager.CONNECTIONS_CHANGED);
 
             this.log(`Connected to profile: ${profileId}`);
-            return provider;
+            return guarded;
         } catch (error) {
             this.log(`Error connecting to profile: ${profileId} - ${(error as Error).message}`, true);
             throw error;
+        }
+    }
+
+    /** Gives up after the connectionTimeout setting. */
+    private async connectInTime(provider: IMQProvider, params: Record<string, any>): Promise<void> {
+        const seconds = getSetting('connectionTimeout');
+        const connecting = provider.connect(params, this.context);
+        let timer: NodeJS.Timeout | undefined;
+        try {
+            await Promise.race([connecting, new Promise((_, reject) => {
+                timer = setTimeout(() => {
+                    // It may still connect later, and nothing would ever close it
+                    connecting.then(() => provider.disconnect()).catch(() => undefined);
+                    reject(new Error(`No connection after ${seconds} seconds. Check the host and port, or raise "mqexplorer.connectionTimeout".`));
+                }, seconds * 1000);
+            })]);
+        } finally {
+            clearTimeout(timer);
         }
     }
 
@@ -477,11 +347,12 @@ export class ConnectionManager {
             // Get the provider
             const provider = this.activeConnections.get(profileId)!;
 
-            // Disconnect
-            await provider.disconnect();
-
-            // Remove from active connections
+            // An unlock ends with the connection, and a failed disconnect must not
+            // leave a dead connection behind
+            this.guard?.lock(profileId);
             this.activeConnections.delete(profileId);
+            this.emit(ConnectionManager.CONNECTIONS_CHANGED);
+            await provider.disconnect();
 
             this.log(`Disconnected from profile: ${profileId}`);
         } catch (error) {
@@ -513,116 +384,20 @@ export class ConnectionManager {
     }
 
     /**
-     * Export connection profiles to a JSON file
-     * @param includePasswords Whether to include passwords in the export (not recommended)
-     * @returns JSON string of connection profiles
+     * Export connection profiles to JSON. Secrets are never included.
      */
-    public async exportConnectionProfiles(includePasswords: boolean = false): Promise<string> {
-        try {
-            this.log('Exporting connection profiles');
-
-            // Get all profiles
-            const profiles = await this.getConnectionProfiles();
-
-            // Create a deep copy of the profiles
-            const exportProfiles = JSON.parse(JSON.stringify(profiles));
-
-            // If including passwords, retrieve them from secure storage
-            if (includePasswords) {
-                for (const profile of exportProfiles) {
-                    switch (profile.providerType) {
-                        case 'ibmmq':
-                            const ibmPassword = await this.context.secrets.get(`mqexplorer.password.${profile.id}`);
-                            if (ibmPassword) {
-                                profile.connectionParams = profile.connectionParams || {};
-                                profile.connectionParams.password = ibmPassword;
-                            }
-                            break;
-
-                        case 'rabbitmq':
-                            const rabbitPassword = await this.context.secrets.get(`mqexplorer.password.${profile.id}`);
-                            if (rabbitPassword) {
-                                profile.connectionParams = profile.connectionParams || {};
-                                profile.connectionParams.password = rabbitPassword;
-                            }
-
-                            // If TLS is enabled, also include the passphrase
-                            if (profile.connectionParams.useTLS && profile.connectionParams.tlsOptions) {
-                                const passphrase = await this.context.secrets.get(`mqexplorer.tlspassphrase.${profile.id}`);
-                                if (passphrase && profile.connectionParams.tlsOptions) {
-                                    profile.connectionParams.tlsOptions = profile.connectionParams.tlsOptions || {};
-                                    profile.connectionParams.tlsOptions.passphrase = passphrase;
-                                }
-                            }
-                            break;
-
-                        case 'kafka':
-                            // If SASL is enabled, include the password
-                            if (profile.connectionParams.sasl) {
-                                const kafkaPassword = await this.context.secrets.get(`mqexplorer.password.${profile.id}`);
-                                if (kafkaPassword) {
-                                    profile.connectionParams.sasl = profile.connectionParams.sasl || {};
-                                    profile.connectionParams.sasl.password = kafkaPassword;
-                                }
-                            }
-                            break;
-
-                        case 'activemq':
-                            // If connect headers are provided, include the passcode
-                            if (profile.connectionParams.connectHeaders) {
-                                const passcode = await this.context.secrets.get(`mqexplorer.password.${profile.id}`);
-                                if (passcode) {
-                                    profile.connectionParams.connectHeaders = profile.connectionParams.connectHeaders || {};
-                                    profile.connectionParams.connectHeaders.passcode = passcode;
-                                }
-                            }
-                            break;
-
-                        case 'azureservicebus':
-                            // Include the connection string if it exists
-                            const connectionString = await this.context.secrets.get(`mqexplorer.connectionstring.${profile.id}`);
-                            if (connectionString) {
-                                profile.connectionParams.connectionString = connectionString;
-                            }
-
-                            // If using AAD credentials, include the client secret
-                            if (profile.connectionParams.useAadAuth && profile.connectionParams.credential) {
-                                const clientSecret = await this.context.secrets.get(`mqexplorer.clientsecret.${profile.id}`);
-                                if (clientSecret) {
-                                    profile.connectionParams.credential = profile.connectionParams.credential || {};
-                                    profile.connectionParams.credential.clientSecret = clientSecret;
-                                }
-                            }
-                            break;
-
-                        case 'awssqs':
-                            // Include the secret access key if it exists
-                            if (profile.connectionParams.credentials) {
-                                const secretAccessKey = await this.context.secrets.get(`mqexplorer.secretaccesskey.${profile.id}`);
-                                if (secretAccessKey) {
-                                    profile.connectionParams.credentials = profile.connectionParams.credentials || {};
-                                    profile.connectionParams.credentials.secretAccessKey = secretAccessKey;
-                                }
-                            }
-                            break;
-                    }
-                }
-            }
-
-            this.log(`Exported ${profiles.length} connection profiles`);
-            return JSON.stringify(exportProfiles, null, 2);
-        } catch (error) {
-            this.log(`Error exporting connection profiles: ${(error as Error).message}`, true);
-            throw error;
-        }
+    public async exportConnectionProfiles(): Promise<string> {
+        const profiles = await this.getConnectionProfiles();
+        this.log(`Exported ${profiles.length} connection profiles`);
+        return JSON.stringify(profiles.map(profile => splitSecrets(profile).profile), null, 2);
     }
 
     /**
      * Import connection profiles from a JSON string
      * @param json JSON string of connection profiles
-     * @returns Number of profiles imported
+     * @returns The imported profiles, without secrets
      */
-    public async importConnectionProfiles(json: string): Promise<number> {
+    public async importConnectionProfiles(json: string): Promise<ConnectionProfile[]> {
         try {
             this.log('Importing connection profiles');
 
@@ -634,10 +409,10 @@ export class ConnectionManager {
             }
 
             // Get existing profiles
-            const existingProfiles = await this.getConnectionProfiles();
+            const existingProfiles = [...await this.getConnectionProfiles()];
 
             // Track imported profiles
-            let importCount = 0;
+            const imported: ConnectionProfile[] = [];
 
             // Process each imported profile
             for (const importedProfile of importedProfiles) {
@@ -652,148 +427,34 @@ export class ConnectionManager {
                     importedProfile.id = crypto.randomUUID();
                 }
 
+                // Take the secrets out before the profile is stored
+                const { profile, secrets } = splitSecrets(importedProfile);
+                const cleanProfile = migrateProfile(profile);
+                await this.storeSecrets(importedProfile, secrets);
+
                 // Check if profile with same ID already exists
                 const existingIndex = existingProfiles.findIndex(p => p.id === importedProfile.id);
 
                 if (existingIndex >= 0) {
-                    // Update existing profile
-                    existingProfiles[existingIndex] = importedProfile;
+                    // Update existing profile. A file from before 0.6 has no
+                    // environment, and must not remove the protection set here
+                    const { environment, readOnly } = existingProfiles[existingIndex];
+                    cleanProfile.environment ??= environment;
+                    cleanProfile.readOnly ??= readOnly;
+                    existingProfiles[existingIndex] = cleanProfile;
                 } else {
                     // Add new profile
-                    existingProfiles.push(importedProfile);
+                    existingProfiles.push(cleanProfile);
                 }
 
-                // Save password and other secrets based on provider type
-                switch (importedProfile.providerType) {
-                    case 'ibmmq':
-                        if ((importedProfile as IBMMQConnectionProfile).connectionParams?.password) {
-                            const password = (importedProfile as IBMMQConnectionProfile).connectionParams.password;
-                            if (password) {
-                                await this.context.secrets.store(`mqexplorer.password.${importedProfile.id}`, password);
-                            }
-
-                            // Remove password from the profile object
-                            delete (importedProfile as IBMMQConnectionProfile).connectionParams.password;
-                        }
-                        break;
-
-                    case 'rabbitmq':
-                        if ((importedProfile as RabbitMQConnectionProfile).connectionParams?.password) {
-                            const password = (importedProfile as RabbitMQConnectionProfile).connectionParams.password;
-                            if (password) {
-                                await this.context.secrets.store(`mqexplorer.password.${importedProfile.id}`, password);
-                            }
-
-                            // Remove password from the profile object
-                            delete (importedProfile as RabbitMQConnectionProfile).connectionParams.password;
-                        }
-
-                        // If TLS is enabled and there's a passphrase, save it securely
-                        if ((importedProfile as RabbitMQConnectionProfile).connectionParams?.useTLS &&
-                            (importedProfile as RabbitMQConnectionProfile).connectionParams?.tlsOptions &&
-                            (importedProfile as RabbitMQConnectionProfile).connectionParams.tlsOptions!.passphrase) {
-                            const passphrase = (importedProfile as RabbitMQConnectionProfile).connectionParams.tlsOptions!.passphrase;
-                            if (passphrase) {
-                                await this.context.secrets.store(`mqexplorer.tlspassphrase.${importedProfile.id}`, passphrase);
-                            }
-
-                            // Remove passphrase from the profile object
-                            if ((importedProfile as RabbitMQConnectionProfile).connectionParams.tlsOptions) {
-                                // Use delete instead of setting to undefined to avoid type issues
-                                delete (importedProfile as RabbitMQConnectionProfile).connectionParams.tlsOptions!.passphrase;
-                            }
-                        }
-                        break;
-
-                    case 'kafka':
-                        // If SASL is enabled and there's a password, save it securely
-                        if ((importedProfile as KafkaConnectionProfile).connectionParams?.sasl &&
-                            (importedProfile as KafkaConnectionProfile).connectionParams.sasl!.password) {
-                            const password = (importedProfile as KafkaConnectionProfile).connectionParams.sasl!.password;
-                            if (password) {
-                                await this.context.secrets.store(`mqexplorer.password.${importedProfile.id}`, password);
-                            }
-
-                            // Remove password from the profile object
-                            if ((importedProfile as KafkaConnectionProfile).connectionParams.sasl) {
-                                // Set to empty string instead of using delete
-                                (importedProfile as KafkaConnectionProfile).connectionParams.sasl!.password = '';
-                            }
-                        }
-                        break;
-
-                    case 'activemq':
-                        // If connect headers are provided and there's a passcode, save it securely
-                        if ((importedProfile as ActiveMQConnectionProfile).connectionParams?.connectHeaders &&
-                            (importedProfile as ActiveMQConnectionProfile).connectionParams.connectHeaders!.passcode) {
-                            const passcode = (importedProfile as ActiveMQConnectionProfile).connectionParams.connectHeaders!.passcode;
-                            if (passcode) {
-                                await this.context.secrets.store(`mqexplorer.password.${importedProfile.id}`, passcode);
-                            }
-
-                            // Remove passcode from the profile object
-                            if ((importedProfile as ActiveMQConnectionProfile).connectionParams.connectHeaders) {
-                                // Use delete instead of setting to undefined to avoid type issues
-                                delete (importedProfile as ActiveMQConnectionProfile).connectionParams.connectHeaders!.passcode;
-                            }
-                        }
-                        break;
-
-                    case 'azureservicebus':
-                        // If connection string is provided, save it securely
-                        if ((importedProfile as AzureServiceBusConnectionProfile).connectionParams?.connectionString) {
-                            const connectionString = (importedProfile as AzureServiceBusConnectionProfile).connectionParams.connectionString;
-                            if (connectionString) {
-                                await this.context.secrets.store(`mqexplorer.connectionstring.${importedProfile.id}`, connectionString);
-                            }
-
-                            // Remove connection string from the profile object
-                            delete (importedProfile as AzureServiceBusConnectionProfile).connectionParams.connectionString;
-                        }
-
-                        // If using AAD credentials and there's a client secret, save it securely
-                        if ((importedProfile as AzureServiceBusConnectionProfile).connectionParams?.useAadAuth &&
-                            (importedProfile as AzureServiceBusConnectionProfile).connectionParams?.credential &&
-                            (importedProfile as AzureServiceBusConnectionProfile).connectionParams.credential!.clientSecret) {
-                            const clientSecret = (importedProfile as AzureServiceBusConnectionProfile).connectionParams.credential!.clientSecret;
-                            if (clientSecret) {
-                                await this.context.secrets.store(`mqexplorer.clientsecret.${importedProfile.id}`, clientSecret);
-                            }
-
-                            // Remove client secret from the profile object
-                            if ((importedProfile as AzureServiceBusConnectionProfile).connectionParams.credential) {
-                                // Use delete instead of setting to undefined to avoid type issues
-                                delete (importedProfile as AzureServiceBusConnectionProfile).connectionParams.credential!.clientSecret;
-                            }
-                        }
-                        break;
-
-                    case 'awssqs':
-                        // If credentials are provided and there's a secret access key, save it securely
-                        if ((importedProfile as AWSSQSConnectionProfile).connectionParams?.credentials &&
-                            (importedProfile as AWSSQSConnectionProfile).connectionParams.credentials!.secretAccessKey) {
-                            const secretAccessKey = (importedProfile as AWSSQSConnectionProfile).connectionParams.credentials!.secretAccessKey;
-                            if (secretAccessKey) {
-                                await this.context.secrets.store(`mqexplorer.secretaccesskey.${importedProfile.id}`, secretAccessKey);
-                            }
-
-                            // Remove secret access key from the profile object
-                            if ((importedProfile as AWSSQSConnectionProfile).connectionParams.credentials) {
-                                // Set to empty string instead of using delete
-                                (importedProfile as AWSSQSConnectionProfile).connectionParams.credentials!.secretAccessKey = '';
-                            }
-                        }
-                        break;
-                }
-
-                importCount++;
+                imported.push(cleanProfile);
             }
 
             // Save updated profiles
-            await this.context.workspaceState.update('mqexplorer.connectionProfiles', existingProfiles);
+            await this.context.workspaceState.update(PROFILES_KEY, existingProfiles);
 
-            this.log(`Imported ${importCount} connection profiles`);
-            return importCount;
+            this.log(`Imported ${imported.length} connection profiles`);
+            return imported;
         } catch (error) {
             this.log(`Error importing connection profiles: ${(error as Error).message}`, true);
             throw error;

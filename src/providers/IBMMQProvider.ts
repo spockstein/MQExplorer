@@ -38,7 +38,21 @@ mq = mockMQ;
 import { IMQProvider, QueueInfo, BrowseOptions, Message, MessageProperties, QueueProperties, TopicInfo, TopicProperties, ChannelInfo, ChannelProperties, ChannelStatus } from './IMQProvider';
 import { IBMMQConnectionProfile } from '../models/connectionProfile';
 import * as vscode from 'vscode';
+import { assertAllDeleted, DeleteFailure, NOT_FOUND } from '../core/deleteResult';
+import { buildQueueInquiry, parsePcf, PCF, PcfMessage, PcfValue } from '../core/pcf';
+import { describeMqQueue, fillTransmissionQueues, toQueueInfo } from '../core/mqQueue';
+import { decodeMqText, parseTransmissionHeader } from '../core/xqh';
 import { ConnectionManager } from '../services/connectionManager';
+
+/** Reason codes that mean the connection is gone. */
+const CONNECTION_LOST = new Set([2009, 2018, 2161, 2162, 2202, 2203]);
+const NOT_AUTHORIZED = 2035;
+const NO_MESSAGE = 2033;
+const TRUNCATED = 2079;
+/** Longer messages are cut short when browsing. */
+const MAX_BROWSE_BYTES = 4 * 1024 * 1024;
+const REPLY_WAIT_MS = 5000;
+const REPLY_PREFIX = 'MQEXPLORER.';
 
 /**
  * IBM MQ Provider implementation with PCF-enhanced operations
@@ -195,135 +209,132 @@ export class IBMMQProvider implements IMQProvider {
         return this.connectionHandle !== null;
     }
 
+    /**
+     * List queues of every type. A queue whose details cannot be read is listed with
+     * the reason, never left out.
+     */
     async listQueues(filter?: string): Promise<QueueInfo[]> {
-        if (!this.isConnected()) {
-            throw new Error('Not connected to Queue Manager');
-        }
-
-        // Ensure IBM MQ library is loaded
-        await this.loadIBMMQLibrary();
-
+        this.requireConnection();
         try {
-            this.log('🔍 Listing queues using optimized approach: known queues first, then dynamic discovery');
-
-            // OPTIMIZATION: Check for known queues first to avoid unnecessary PCF calls
-            let queueNames: string[] = [];
-            let discoveryMethod = 'dynamic';
-
-            // First check: Do we have known queues configured?
-            const knownQueues = this.getKnownQueuesFromProfile(filter);
-            if (knownQueues.length > 0) {
-                this.log(`🚀 Using known queues from profile (${knownQueues.length} queues) - skipping dynamic discovery for performance`);
-                queueNames = knownQueues;
-                discoveryMethod = 'cached';
+            const known = this.connectionParams?.knownQueues ?? [];
+            const queues: QueueInfo[] = [];
+            if (known.length > 0) {
+                for (const name of known) {
+                    queues.push(await this.describeQueue(name));
+                }
             } else {
-                // Only attempt dynamic discovery if no known queues are configured
-                this.log(`🔍 No known queues configured, attempting dynamic PCF discovery`);
-                try {
-                    queueNames = await this.discoverQueuesUsingRealPCF(filter || '*');
-                    this.log(`📋 Dynamic discovery found ${queueNames.length} queues`);
-                } catch (discoveryError) {
-                    const mqError = discoveryError as any;
-                    if (mqError.mqrc === 2018) { // MQRC_HCONN_ERROR - stale connection
-                        this.log(`❌ Connection is stale (MQRC_HCONN_ERROR 2018) - please disconnect and reconnect`, true);
-                        throw new Error('Connection to queue manager has been lost. Please disconnect and reconnect.');
-                    } else if (mqError.mqrc === 2035) { // MQRC_NOT_AUTHORIZED
-                        this.log(`⚠️ Dynamic discovery failed due to authorization (MQRC: 2035) - consider configuring known queues for better performance`);
-                        return [];
-                    } else {
-                        this.log(`⚠️ Dynamic discovery failed: ${(discoveryError as Error).message}`);
-                        return [];
-                    }
-                }
+                queues.push(...await this.inquireAllQueues());
             }
+            fillTransmissionQueues(queues);
 
-            if (queueNames.length === 0) {
-                this.log(`⚠️ No queues available from either dynamic discovery or known queues cache`);
-                return [];
-            }
-
-            this.log(`📋 Using ${discoveryMethod} discovery method with ${queueNames.length} queues`);
-
-            const discoveredQueues: QueueInfo[] = [];
-
-            for (const queueName of queueNames) {
-                try {
-                    const depth = await this.getQueueDepth(queueName);
-                    if (depth >= 0) {
-                        const queueInfo: QueueInfo = {
-                            name: queueName,
-                            depth: depth,
-                            type: 'Local',
-                            description: discoveryMethod === 'cached'
-                                ? `Queue ${queueName} (from known queues)`
-                                : `Queue ${queueName}`
-                        };
-                        discoveredQueues.push(queueInfo);
-                        this.log(`✅ Accessible queue: ${queueName} (depth: ${depth}) [${discoveryMethod}]`);
-                    }
-                } catch (error) {
-                    const mqError = error as any;
-                    if (mqError.mqrc === (mq as any)?.MQC?.MQRC_UNKNOWN_OBJECT_NAME) {
-                        this.log(`⚠️ Queue ${queueName} does not exist (MQRC: 2085)`);
-                    } else if (mqError.mqrc === 2035) { // MQRC_NOT_AUTHORIZED
-                        this.log(`⚠️ Not authorized to access queue ${queueName} (MQRC: 2035)`);
-                        // Still add to list but with depth 0 and note about authorization
-                        const queueInfo: QueueInfo = {
-                            name: queueName,
-                            depth: 0,
-                            type: 'Local',
-                            description: `Queue ${queueName} (access restricted)`
-                        };
-                        discoveredQueues.push(queueInfo);
-                    } else {
-                        this.log(`❌ Error accessing queue ${queueName}: ${(error as Error).message}`);
-                    }
-                }
-            }
-
-            const filteredQueues = filter
-                ? discoveredQueues.filter(q => q.name.toLowerCase().includes(filter.toLowerCase()))
-                : discoveredQueues;
-
-            filteredQueues.sort((a, b) => a.name.localeCompare(b.name));
-
-            this.log(`📋 Found ${filteredQueues.length} accessible queues (method: ${discoveryMethod})`);
-            return filteredQueues;
+            const wanted = filter?.toLowerCase();
+            return queues
+                .filter(queue => !wanted || queue.name.toLowerCase().includes(wanted))
+                .sort((a, b) => a.name.localeCompare(b.name));
         } catch (error) {
-            this.log(`❌ Error listing queues: ${(error as Error).message}`, true);
+            this.log(`Error listing queues: ${(error as Error).message}`, true);
+            if ((error as any).mqrc === NOT_AUTHORIZED) {
+                throw new Error('This user may not list queues. Ask for access to SYSTEM.ADMIN.COMMAND.QUEUE and ' +
+                    'SYSTEM.DEFAULT.MODEL.QUEUE, or enter the queue names under Known Queues in the connection profile.');
+            }
             throw error;
         }
     }
 
     /**
-     * TASK 1.4: Message Browsing (IBM MQ - Peek)
-     * PCF-enhanced browsing with fallback to placeholder messages
+     * Browse without changing the queue. Opens for browse only, so it also works
+     * while a channel holds a transmission queue for exclusive input.
      */
     async browseMessages(queueName: string, options?: BrowseOptions): Promise<Message[]> {
-        if (!this.isConnected()) {
-            throw new Error('Not connected to Queue Manager');
-        }
+        this.requireConnection();
+        const limit = options?.limit || 10;
+        const skip = options?.startPosition || 0;
+        const messages: Message[] = [];
+        const { hObj } = await this.openQueue(queueName, mq.MQC.MQOO_BROWSE | mq.MQC.MQOO_FAIL_IF_QUIESCING);
 
         try {
-            const limit = options?.limit || 10;
-            this.log(`📖 Browsing messages in queue: ${queueName} (limit: ${limit})`);
+            const buffer = Buffer.alloc(MAX_BROWSE_BYTES);
+            for (let i = 0; i < skip + limit; i++) {
+                const mqmd = new mq.MQMD();
+                const gmo = new mq.MQGMO();
+                gmo.Options = (i === 0 ? mq.MQC.MQGMO_BROWSE_FIRST : mq.MQC.MQGMO_BROWSE_NEXT) |
+                    mq.MQC.MQGMO_NO_WAIT | mq.MQC.MQGMO_FAIL_IF_QUIESCING | mq.MQC.MQGMO_ACCEPT_TRUNCATED_MSG;
+                gmo.MatchOptions = mq.MQC.MQMO_NONE;
 
-            // Get queue depth first
-            const queueDepth = await this.getQueueDepth(queueName);
-            this.log(`📊 Queue depth: ${queueDepth} for queue: ${queueName}`);
-
-            if (queueDepth === 0) {
-                this.log(`📭 Queue is empty: ${queueName}`);
-                return [];
+                // A skipped message needs no body
+                const target = i < skip ? buffer.subarray(0, 1) : buffer;
+                const read = this.getMessage(hObj, mqmd, gmo, target);
+                if (!read) {
+                    break;
+                }
+                if (i >= skip) {
+                    messages.push(this.toMessage(mqmd, Buffer.from(buffer.subarray(0, read.length)), read.truncated));
+                }
+                if (i % 100 === 99) {
+                    // Each get blocks, so let the rest of the extension run
+                    await new Promise(resolve => setImmediate(resolve));
+                }
             }
+        } finally {
+            await this.closeObject(hObj, queueName).catch(() => undefined);
+        }
+        this.log(`Browsed ${messages.length} messages in queue: ${queueName}`);
+        return messages;
+    }
 
-            // Browse real messages - NO PLACEHOLDERS
-            const actualMessages = await this.browseMessagesWithTimeout(queueName, limit);
-            this.log(`✅ Successfully browsed ${actualMessages.length} real messages from ${queueName}`);
-            return actualMessages;
+    private toMessage(mqmd: any, data: Buffer, truncated: boolean): Message {
+        const messageId = mqmd.MsgId.toString('hex').toUpperCase();
+        const correlationId = mqmd.CorrelId.toString('hex').toUpperCase();
+        const format = String(mqmd.Format ?? '').trim();
+        const header = format === 'MQXMIT' ? parseTransmissionHeader(data) : undefined;
+
+        const properties: MessageProperties = {
+            format,
+            persistence: mqmd.Persistence,
+            priority: mqmd.Priority,
+            messageId,
+            replyToQueue: String(mqmd.ReplyToQ ?? '').trim(),
+            replyToQueueManager: String(mqmd.ReplyToQMgr ?? '').trim(),
+            putDate: mqmd.PutDate,
+            putTime: mqmd.PutTime,
+            encoding: mqmd.Encoding,
+            codedCharSetId: mqmd.CodedCharSetId,
+            ...(truncated ? { truncated: `only the first ${MAX_BROWSE_BYTES} bytes are shown` } : {})
+        };
+        let payload: string;
+        if (header) {
+            properties.targetQueue = header.targetQueue;
+            properties.targetQueueManager = header.targetQueueManager;
+            properties.original = header.original;
+            payload = decodeMqText(header.body, header.original.codedCharSetId);
+        } else {
+            payload = format === 'MQSTR' ? decodeMqText(data, mqmd.CodedCharSetId) : data.toString('utf8');
+        }
+
+        return {
+            id: messageId,
+            key: `${messageId}:${correlationId}`,
+            correlationId: /^0*$/.test(correlationId) ? '' : correlationId,
+            timestamp: this.convertMQMDTimestamp(mqmd.PutDate, mqmd.PutTime),
+            payload,
+            properties
+        };
+    }
+
+    /** One get. Returns undefined if there is no message. */
+    private getMessage(hObj: any, mqmd: any, gmo: any, buffer: Buffer): { length: number; truncated: boolean } | undefined {
+        try {
+            const length = mq.GetSync(hObj, mqmd, gmo, buffer) as unknown as number;
+            return { length: Math.min(length, buffer.length), truncated: false };
         } catch (error) {
-            this.log(`❌ Error browsing messages: ${(error as Error).message}`, true);
-            throw error;
+            const mqrc = (error as any).mqrc;
+            if (mqrc === NO_MESSAGE) {
+                return undefined;
+            }
+            if (mqrc === TRUNCATED) {
+                return { length: buffer.length, truncated: true };
+            }
+            throw this.mqError('Reading a message failed', error);
         }
     }
 
@@ -351,9 +362,9 @@ export class IBMMQProvider implements IMQProvider {
 
             const hObj = await new Promise<any>((resolve, reject) => {
                 // @ts-ignore - IBM MQ types are incorrect
-                mqLib.Open(this.connectionHandle!, mqOd, openOptions, function(err: any, obj: any) {
+                mqLib.Open(this.connectionHandle!, mqOd, openOptions, (err: any, obj: any) => {
                     if (err) {
-                        reject(new Error(`Error opening queue for put: ${err.message}`));
+                        reject(this.mqError(`Cannot open ${queueName} to send`, err));
                     } else {
                         resolve(obj);
                     }
@@ -365,10 +376,10 @@ export class IBMMQProvider implements IMQProvider {
                 const mqMd = new mqLib.MQMD();
                 mqMd.Format = properties?.format || mqLib.MQC.MQFMT_STRING;
                 mqMd.Persistence = properties?.persistence || mqLib.MQC.MQPER_PERSISTENT;
-                mqMd.Priority = properties?.priority || 5;
+                mqMd.Priority = properties?.priority ?? 5;
 
                 if (properties?.correlationId) {
-                    mqMd.CorrelId = Buffer.from(properties.correlationId);
+                    mqMd.CorrelId = this.toCorrelationId(properties.correlationId);
                 }
                 if (properties?.replyToQueue) {
                     mqMd.ReplyToQ = properties.replyToQueue;
@@ -380,12 +391,13 @@ export class IBMMQProvider implements IMQProvider {
                 // Set up put message options
                 const mqPmo = new mq.MQPMO();
                 // Try with syncpoint first to ensure message is committed
-                mqPmo.Options = mq.MQC.MQPMO_SYNCPOINT | mq.MQC.MQPMO_NEW_MSG_ID | mq.MQC.MQPMO_NEW_CORREL_ID;
+                mqPmo.Options = mq.MQC.MQPMO_SYNCPOINT | mq.MQC.MQPMO_NEW_MSG_ID |
+                    (properties?.correlationId ? 0 : mq.MQC.MQPMO_NEW_CORREL_ID);
 
                 // Convert payload to buffer if needed
                 const messageBuffer = typeof payload === 'string' ? Buffer.from(payload, 'utf8') : payload;
 
-                this.log(`📤 Putting message: "${typeof payload === 'string' ? payload.substring(0, 100) : '[Binary data]'}" (${messageBuffer.length} bytes)`);
+                this.log(`📤 Putting message (${messageBuffer.length} bytes)`);
 
                 // Put the message
                 await new Promise<void>((resolve, reject) => {
@@ -415,41 +427,8 @@ export class IBMMQProvider implements IMQProvider {
                 });
                 this.log(`✅ Transaction committed successfully`);
 
-                // Add a small delay to ensure the message is committed
-                await new Promise(resolve => setTimeout(resolve, 100));
-
                 // Emit queue updated event for UI refresh
-                if (this.connectionManager) {
-                    this.connectionManager.emit('queueUpdated', queueName);
-                }
-
-                // Verify the message was put by checking queue depth
-                try {
-                    const newDepth = await this.getQueueDepth(queueName);
-                    this.log(`📊 Queue depth after put: ${queueName} = ${newDepth}`);
-
-                    if (newDepth === 0) {
-                        this.log(`⚠️ WARNING: Queue depth is still 0 after put. Possible causes:`);
-                        this.log(`   - Message consumed by another application`);
-                        this.log(`   - Queue has special configuration (e.g., trigger, alias)`);
-                        this.log(`   - Message rejected due to format/size issues`);
-
-                        // Try to browse immediately to see if message exists
-                        this.log(`🔍 Attempting immediate browse to verify message existence...`);
-                        try {
-                            const messages = await this.browseMessagesWithTimeout(queueName, 1);
-                            if (messages.length > 0) {
-                                this.log(`✅ Message found via browse despite depth=0`);
-                            } else {
-                                this.log(`❌ No messages found via browse - message may have been consumed`);
-                            }
-                        } catch (browseError) {
-                            this.log(`❌ Browse verification failed: ${(browseError as Error).message}`);
-                        }
-                    }
-                } catch (depthError) {
-                    this.log(`⚠️ Could not verify queue depth after put: ${(depthError as Error).message}`);
-                }
+                this.connectionManager?.emit('queueUpdated', queueName);
             } finally {
                 // Close the queue
                 await new Promise<void>((resolve) => {
@@ -497,55 +476,16 @@ export class IBMMQProvider implements IMQProvider {
         try {
             this.log(`🧹 Clearing queue: ${queueName}`);
 
-            // Open queue for input (destructive read)
-            const mqOd = new mq.MQOD();
-            mqOd.ObjectName = queueName;
-            mqOd.ObjectType = mq.MQC.MQOT_Q;
-
-            const openOptions = mq.MQC.MQOO_INPUT_AS_Q_DEF | mq.MQC.MQOO_FAIL_IF_QUIESCING;
-
-            const hObj = await new Promise<any>((resolve, reject) => {
-                // @ts-ignore - IBM MQ types are incorrect
-                mq.Open(this.connectionHandle!, mqOd, openOptions, function(err: any, obj: mq.MQObject) {
-                    if (err) {
-                        reject(new Error(`Error opening queue for clear: ${err.message}`));
-                    } else {
-                        resolve(obj);
-                    }
-                });
-            });
+            await this.refuseTransmissionQueue(queueName);
+            const { hObj } = await this.openQueue(queueName, mq.MQC.MQOO_INPUT_AS_Q_DEF | mq.MQC.MQOO_FAIL_IF_QUIESCING);
 
             try {
                 let messagesCleared = 0;
-                let continueClearing = true;
-
-                while (continueClearing) {
-                    try {
-                        // Get message with immediate return (no wait)
-                        const mqMd = new mq.MQMD();
-                        const mqGmo = new mq.MQGMO();
-                        mqGmo.Options = mq.MQC.MQGMO_NO_SYNCPOINT | mq.MQC.MQGMO_NO_WAIT | mq.MQC.MQGMO_ACCEPT_TRUNCATED_MSG;
-                        mqGmo.WaitInterval = 0;
-
-                        await new Promise<void>((resolve, reject) => {
-                            // @ts-ignore - IBM MQ types are incorrect
-                            mq.Get(hObj, mqMd, mqGmo, Buffer.alloc(1), function(err: any, _hObj: any, _gmo: any, _md: any, _buffer: any, _hConn: any) {
-                                if (err) {
-                                    if (err.mqrc === mq.MQC.MQRC_NO_MSG_AVAILABLE) {
-                                        // No more messages
-                                        continueClearing = false;
-                                        resolve();
-                                    } else {
-                                        reject(new Error(`Error getting message during clear: ${err.message}`));
-                                    }
-                                } else {
-                                    messagesCleared++;
-                                    resolve();
-                                }
-                            });
-                        });
-                    } catch (error) {
-                        continueClearing = false;
+                while (this.removeMessage(hObj, new mq.MQMD(), mq.MQC.MQMO_NONE)) {
+                    messagesCleared++;
+                    if (messagesCleared % 100 === 0) {
+                        // Each get blocks, so let the rest of the extension run
+                        await new Promise(resolve => setImmediate(resolve));
                     }
                 }
 
@@ -577,325 +517,188 @@ export class IBMMQProvider implements IMQProvider {
      * Delete a specific message from a queue using destructive get (FIXED implementation)
      */
     async deleteMessage(queueName: string, messageId: string): Promise<void> {
-        if (!this.isConnected()) {
-            throw new Error('Not connected to Queue Manager');
-        }
-
-        this.log(`🗑️ Delete message ${messageId} from queue: ${queueName}`);
-
-        let openedQ: { hObj: any; name: string } | null = null;
-        try {
-            // Open queue for input (destructive read) - use shared access to avoid blocking
-            openedQ = await this.openQueue(queueName, mq.MQC.MQOO_INPUT_SHARED | mq.MQC.MQOO_FAIL_IF_QUIESCING);
-
-            // For IBM MQ, we'll use a position-based approach since message IDs are complex
-            // Parse the messageId to get the position (format: MSG_<position>_<timestamp>)
-            let targetPosition = -1;
-            const msgIdMatch = messageId.match(/^MSG_(\d+)_/);
-            if (msgIdMatch) {
-                targetPosition = parseInt(msgIdMatch[1], 10) - 1; // Convert to 0-based index
-            } else {
-                // If messageId doesn't match expected format, try to find by content
-                this.log(`⚠️ Message ID ${messageId} doesn't match expected format, searching by content`);
-            }
-
-            let messageFound = false;
-            let messagesProcessed = 0;
-            const maxMessages = 1000; // Safety limit
-
-            // If we have a target position, try to delete that specific message
-            if (targetPosition >= 0) {
-                this.log(`🎯 Attempting to delete message at position ${targetPosition + 1}`);
-
-                // Skip to the target position by browsing
-                for (let i = 0; i < targetPosition; i++) {
-                    try {
-                        const browseOption = i === 0 ? mq.MQC.MQGMO_BROWSE_FIRST : mq.MQC.MQGMO_BROWSE_NEXT;
-                        const content = await this.internalGetMessage(
-                            openedQ.hObj,
-                            browseOption | mq.MQC.MQGMO_FAIL_IF_QUIESCING,
-                            queueName,
-                            "Browse to position"
-                        );
-
-                        if (content === null) {
-                            throw new Error(`Message at position ${targetPosition + 1} not found - queue may have fewer messages`);
-                        }
-                    } catch (error) {
-                        if (error instanceof Error && 'mqrc' in error) {
-                            const mqErr = error as any;
-                            if (mqErr.mqrc === 2033) { // MQRC_NO_MSG_AVAILABLE
-                                throw new Error(`Message at position ${targetPosition + 1} not found - queue has only ${i} messages`);
-                            }
-                        }
-                        throw error;
-                    }
-                }
-
-                // Now delete the message at the target position
-                try {
-                    const deletedMessage = await this.internalGetMessage(
-                        openedQ.hObj,
-                        mq.MQC.MQGMO_NO_SYNCPOINT | mq.MQC.MQGMO_FAIL_IF_QUIESCING,
-                        queueName,
-                        "Delete target message"
-                    );
-
-                    if (deletedMessage !== null) {
-                        messageFound = true;
-                        this.log(`✅ Successfully deleted message at position ${targetPosition + 1} from queue: ${queueName}`);
-
-                        // Emit queue updated event for UI refresh
-                        if (this.connectionManager) {
-                            this.connectionManager.emit('queueUpdated', queueName);
-                        }
-                    }
-                } catch (error) {
-                    if (error instanceof Error && 'mqrc' in error) {
-                        const mqErr = error as any;
-                        if (mqErr.mqrc === 2033) { // MQRC_NO_MSG_AVAILABLE
-                            throw new Error(`Message at position ${targetPosition + 1} not found`);
-                        }
-                    }
-                    throw error;
-                }
-            } else {
-                // Fallback: search by content or delete first message if messageId is simple
-                this.log(`🔍 Searching for message by content or using fallback deletion`);
-
-                try {
-                    const deletedMessage = await this.internalGetMessage(
-                        openedQ.hObj,
-                        mq.MQC.MQGMO_NO_SYNCPOINT | mq.MQC.MQGMO_FAIL_IF_QUIESCING,
-                        queueName,
-                        "Delete first message"
-                    );
-
-                    if (deletedMessage !== null) {
-                        messageFound = true;
-                        this.log(`✅ Successfully deleted message from queue: ${queueName}`);
-
-                        // Emit queue updated event for UI refresh
-                        if (this.connectionManager) {
-                            this.connectionManager.emit('queueUpdated', queueName);
-                        }
-                    }
-                } catch (error) {
-                    if (error instanceof Error && 'mqrc' in error) {
-                        const mqErr = error as any;
-                        if (mqErr.mqrc === 2033) { // MQRC_NO_MSG_AVAILABLE
-                            throw new Error(`No messages available in queue ${queueName}`);
-                        }
-                    }
-                    throw error;
-                }
-            }
-
-            if (!messageFound) {
-                throw new Error(`Failed to delete message ${messageId} from queue ${queueName}`);
-            }
-
-        } catch (error) {
-            this.log(`❌ Error deleting message: ${(error as Error).message}`, true);
-            throw error;
-        } finally {
-            if (openedQ && openedQ.hObj) {
-                try {
-                    await this.closeObject(openedQ.hObj, queueName);
-                } catch (closeErr) {
-                    this.log(`⚠️ Error closing queue ${queueName} after delete: ${(closeErr as Error).message}`);
-                }
-            }
-        }
+        await this.deleteMessages(queueName, [messageId]);
     }
 
     /**
-     * Delete multiple messages from a queue using destructive get (from reference implementation)
+     * Delete messages by message ID and correlation ID. A message that is gone is
+     * reported; no other message is touched.
      */
     async deleteMessages(queueName: string, messageIds: string[]): Promise<void> {
         if (!this.isConnected()) {
             throw new Error('Not connected to Queue Manager');
         }
 
-        this.log(`🗑️ Delete ${messageIds.length} messages from queue: ${queueName}`);
+        this.log(`Deleting ${messageIds.length} messages from queue: ${queueName}`);
 
-        if (messageIds.length === 0) {
-            return;
-        }
-
-        // For multiple message deletion, we'll use the clearQueue approach but with selective deletion
-        let openedQ: { hObj: mq.MQObject; name: string } | null = null;
-        let deletedCount = 0;
+        await this.refuseTransmissionQueue(queueName);
+        const failures: DeleteFailure[] = [];
+        let deleted = 0;
+        const openedQ = await this.openQueue(queueName, mq.MQC.MQOO_INPUT_SHARED | mq.MQC.MQOO_FAIL_IF_QUIESCING);
 
         try {
-            // If user wants to delete all messages, use the efficient clearQueue approach
-            if (messageIds.includes('*') || messageIds.includes('ALL')) {
-                // Open queue for exclusive input to clear all messages
-                openedQ = await this.openQueue(queueName, mq.MQC.MQOO_INPUT_EXCLUSIVE | mq.MQC.MQOO_FAIL_IF_QUIESCING);
-                await this.clearQueueInternal(openedQ.hObj, queueName);
-                this.log(`✅ Successfully cleared all messages from queue: ${queueName}`);
-                return;
-            }
-
-            // Open queue for input (destructive read)
-            openedQ = await this.openQueue(queueName, mq.MQC.MQOO_INPUT_SHARED | mq.MQC.MQOO_FAIL_IF_QUIESCING);
-
-            this.log(`📋 Deleting ${messageIds.length} messages using simplified approach`);
-
-            // For multiple message deletion, we'll use a simplified approach:
-            // Delete messages one by one from the front of the queue
-            for (let i = 0; i < messageIds.length; i++) {
+            for (const messageId of new Set(messageIds)) {
                 try {
-                    const deletedMessage = await this.internalGetMessage(
-                        openedQ.hObj,
-                        mq.MQC.MQGMO_NO_SYNCPOINT | mq.MQC.MQGMO_FAIL_IF_QUIESCING,
-                        queueName,
-                        `Multi-delete ${i + 1}/${messageIds.length}`
-                    );
-
-                    if (deletedMessage !== null) {
-                        deletedCount++;
-                        this.log(`✅ Deleted message ${deletedCount}/${messageIds.length}`);
+                    if (this.deleteByKey(openedQ.hObj, messageId)) {
+                        deleted++;
                     } else {
-                        this.log(`⚠️ No message found for deletion ${i + 1}/${messageIds.length}`);
-                        break; // No more messages
+                        failures.push({ messageId, reason: NOT_FOUND });
                     }
                 } catch (error) {
-                    if (error instanceof Error && 'mqrc' in error) {
-                        const mqErr = error as any;
-                        if (mqErr.mqrc === 2033) { // MQRC_NO_MSG_AVAILABLE
-                            this.log(`⚠️ No more messages available after deleting ${deletedCount} messages`);
-                            break;
-                        }
-                    }
-                    this.log(`❌ Error deleting message ${i + 1}: ${(error as Error).message}`);
-                    // Continue with next message instead of failing completely
+                    failures.push({ messageId, reason: (error as Error).message });
                 }
             }
-
-            this.log(`✅ Successfully deleted ${deletedCount} of ${messageIds.length} messages from queue: ${queueName}`);
-
-            if (deletedCount < messageIds.length) {
-                this.log(`⚠️ Note: Only ${deletedCount} of ${messageIds.length} messages were deleted. Some messages may have been consumed by other applications or may not exist.`);
-            }
-
-            // Emit queue updated event for UI refresh if any messages were deleted
-            if (deletedCount > 0 && this.connectionManager) {
-                this.connectionManager.emit('queueUpdated', queueName);
-            }
-
-        } catch (error) {
-            this.log(`❌ Error deleting messages: ${(error as Error).message}`, true);
-            throw error;
         } finally {
-            if (openedQ && openedQ.hObj) {
-                try {
-                    await this.closeObject(openedQ.hObj, queueName);
-                } catch (closeErr) {
-                    this.log(`⚠️ Error closing queue ${queueName} after multi-delete: ${(closeErr as Error).message}`);
-                }
-            }
-        }
-    }
-
-    /**
-     * Internal method to clear queue using destructive get (from reference implementation)
-     */
-    private async clearQueueInternal(hObj: mq.MQObject, queueName: string): Promise<number> {
-        let messagesCleared = 0;
-        const mqmd = new mq.MQMD();
-        const gmo = new mq.MQGMO();
-        gmo.Options = mq.MQC.MQGMO_NO_WAIT | mq.MQC.MQGMO_NO_SYNCPOINT | mq.MQC.MQGMO_FAIL_IF_QUIESCING;
-        const buffer = Buffer.alloc(1024); // Small buffer is fine, we don't care about content
-
-        while (true) {
             try {
-                // @ts-ignore - IBM MQ types are incorrect
-                const length = mq.GetSync(hObj, mqmd, gmo, buffer) as number;
-                if (length !== undefined && length >= 0) {
-                    messagesCleared++;
-                }
-            } catch (err) {
-                if (err instanceof Error && 'mqrc' in err) {
-                    const mqErr = err as any;
-                    if (mqErr.mqrc === 2033) { // MQRC_NO_MSG_AVAILABLE
-                        break; // No more messages, exit loop
-                    }
-                    throw err; // Re-throw any other MQ errors
-                }
-                throw err; // Re-throw non-MQ errors
+                await this.closeObject(openedQ.hObj, queueName);
+            } catch (closeErr) {
+                this.log(`Error closing queue ${queueName} after delete: ${(closeErr as Error).message}`);
             }
         }
 
-        this.log(`🧹 Cleared ${messagesCleared} messages from queue: ${queueName}`);
-        return messagesCleared;
+        this.log(`Deleted ${deleted} of ${messageIds.length} messages from queue: ${queueName}`);
+
+        // Emit queue updated event for UI refresh if any messages were deleted
+        if (deleted > 0 && this.connectionManager) {
+            this.connectionManager.emit('queueUpdated', queueName);
+        }
+
+        assertAllDeleted(deleted, failures);
     }
 
     /**
-     * TASK 1.6: Basic Queue Operations - Get Queue Properties (PCF-enhanced)
+     * Remove the one message that matches a key from browseMessages
+     * @returns false if no message matches
      */
+    private deleteByKey(hObj: mq.MQObject, key: string): boolean {
+        const match = /^([0-9A-F]{48}):([0-9A-F]{48})$/.exec(key);
+        if (!match) {
+            throw new Error('message has no usable message ID');
+        }
+
+        const mqmd = new mq.MQMD();
+        mqmd.MsgId = Buffer.from(match[1], 'hex');
+        mqmd.CorrelId = Buffer.from(match[2], 'hex');
+
+        return this.removeMessage(hObj, mqmd, mq.MQC.MQMO_MATCH_MSG_ID | mq.MQC.MQMO_MATCH_CORREL_ID);
+    }
+
+    /**
+     * Remove the next message that matches. Returns false when there is none.
+     */
+    private removeMessage(hObj: mq.MQObject, mqmd: mq.MQMD, matchOptions: number): boolean {
+        const gmo = new mq.MQGMO();
+        gmo.Options = mq.MQC.MQGMO_NO_SYNCPOINT | mq.MQC.MQGMO_NO_WAIT |
+            mq.MQC.MQGMO_FAIL_IF_QUIESCING | mq.MQC.MQGMO_ACCEPT_TRUNCATED_MSG;
+        gmo.MatchOptions = matchOptions;
+
+        try {
+            // The body is not needed, so a tiny buffer is enough
+            // @ts-ignore - IBM MQ types are incorrect
+            mq.GetSync(hObj, mqmd, gmo, Buffer.alloc(1));
+            return true;
+        } catch (error) {
+            const mqrc = (error as any).mqrc;
+            if (mqrc === 2079) { // MQRC_TRUNCATED_MSG_ACCEPTED: removed, body cut short
+                return true;
+            }
+            if (mqrc === 2033) { // MQRC_NO_MSG_AVAILABLE
+                return false;
+            }
+            throw error;
+        }
+    }
+
     async getQueueProperties(queueName: string): Promise<QueueProperties> {
+        this.requireConnection();
+        const values = await this.inquireQueue(queueName);
+        const queue = toQueueInfo(values);
+        const local = queue.queueKind === 'local';
+        return {
+            name: queueName,
+            type: queue.type,
+            description: queue.description,
+            ...(local ? {
+                depth: queue.depth,
+                maxDepth: values.get(PCF.IA_MAX_Q_DEPTH) as number,
+                usage: queue.isTransmission ? 'Transmission' : 'Normal'
+            } : {}),
+            ...(queue.remote ? {
+                remoteQueue: queue.remote.queue,
+                remoteQueueManager: queue.remote.queueManager,
+                transmissionQueue: queue.remote.xmitQueue ?? 'default'
+            } : {}),
+            ...(queue.aliasTarget ? { targetQueue: queue.aliasTarget } : {}),
+            defaultPersistence: values.get(PCF.IA_DEF_PERSISTENCE) === 1 ? 'Persistent' : 'Not persistent',
+            defaultPriority: values.get(PCF.IA_DEF_PRIORITY)
+        };
+    }
+
+    async getQueueDepth(queueName: string): Promise<number> {
+        this.requireConnection();
+        const queue = toQueueInfo(await this.inquireQueue(queueName));
+        if (queue.depth === undefined) {
+            throw new Error(`${queueName} has no depth, because it is ${describeMqQueue(queue)}`);
+        }
+        return queue.depth;
+    }
+
+    /** Messages on a transmission queue belong to a channel, so they are never removed here. */
+    private async refuseTransmissionQueue(queueName: string): Promise<void> {
+        let queue: QueueInfo;
+        try {
+            queue = toQueueInfo(await this.inquireQueue(queueName));
+        } catch (error) {
+            if ((error as any).mqrc === NOT_AUTHORIZED) {
+                return; // Removing messages needs no right to inquire
+            }
+            throw error;
+        }
+        if (queue.isTransmission) {
+            throw new Error(`${queueName} is a transmission queue. Its messages are on their way to another queue manager, so MQ Explorer does not delete them.`);
+        }
+    }
+
+    private requireConnection(): void {
         if (!this.isConnected()) {
             throw new Error('Not connected to Queue Manager');
         }
+    }
 
-        try {
-            this.log(`📊 Getting properties for queue: ${queueName}`);
-
-            // Get current depth using our improved method
-            const currentDepth = await this.getQueueDepth(queueName);
-
-            // Get additional properties using inquiry
-            const additionalProps = await this.getQueuePropertiesInquiry(queueName);
-
-            const properties: QueueProperties = {
-                name: queueName,
-                depth: currentDepth >= 0 ? currentDepth : 0,
-                maxDepth: additionalProps.maxDepth || 5000,
-                description: `Queue ${queueName}`,
-                type: 'Local',
-                ...additionalProps
-            };
-
-            this.log(`✅ Retrieved properties for queue: ${queueName}`);
-            return properties;
-        } catch (error) {
-            this.log(`❌ Error getting queue properties: ${(error as Error).message}`, true);
-            throw error;
+    /** IBM MQ's error with a readable message. Marks the connection as gone if it is. */
+    private mqError(what: string, error: any): Error {
+        const mqrc = error?.mqrc;
+        let reason = `${error?.message ?? error}`;
+        if (CONNECTION_LOST.has(mqrc)) {
+            this.connectionHandle = null;
+            reason = 'Connection to the queue manager has been lost. Disconnect and connect again';
+        } else if (mqrc === NOT_AUTHORIZED) {
+            reason = 'this user is not authorised';
+        } else if (mqrc === 2045) {
+            reason = 'IBM MQ does not allow this on a remote queue. Browse its transmission queue, or open the target queue on its own queue manager';
+        } else if (mqrc === 2085) {
+            reason = 'the queue does not exist';
         }
+        return Object.assign(new Error(`${what}: ${reason}${mqrc ? ` (reason ${mqrc})` : ''}`), { mqcc: error?.mqcc, mqrc });
     }
 
-    /**
-     * Get queue depth using PCF
-     */
-    async getQueueDepth(queueName: string): Promise<number> {
-        // Skip PCF for now and use simple method directly
-        // PCF has complex MQAttr requirements that need more investigation
-        this.log(`🔍 Using simple depth method for queue: ${queueName}`);
-        return await this.getQueueDepthSimple(queueName);
+    /** Correlation IDs are 24 bytes: either given as hex, or as text that is padded. */
+    private toCorrelationId(value: string): Buffer {
+        const bytes = /^[0-9a-f]{48}$/i.test(value) ? Buffer.from(value, 'hex') : Buffer.from(value, 'utf8');
+        const id = Buffer.alloc(24);
+        bytes.copy(id);
+        return id;
     }
 
-    /**
-     * Open a queue with specified options - from reference implementation.
-     * Detects stale connection handles (MQRC_HCONN_ERROR 2018) and invalidates the connection.
-     */
-    private async openQueue(queueName: string, openOptions: number): Promise<{ hObj: mq.MQObject; name: string }> {
+    private openQueue(queueName: string, openOptions: number): Promise<{ hObj: any; name: string }> {
         return new Promise((resolve, reject) => {
             const od = new mq.MQOD();
             od.ObjectName = queueName;
             od.ObjectType = mq.MQC.MQOT_Q;
-
-            // @ts-ignore - IBM MQ types are incorrect
-            mq.Open(this.connectionHandle!, od, openOptions, (err: any, hObj: mq.MQObject) => {
+            mq.Open(this.connectionHandle!, od, openOptions, (err: any, hObj: any) => {
                 if (err) {
-                    // Detect stale connection handle - invalidate so isConnected() returns false
-                    if (err.mqrc === 2018) { // MQRC_HCONN_ERROR
-                        this.log(`❌ Connection handle is stale (MQRC_HCONN_ERROR 2018) - invalidating connection`, true);
-                        this.connectionHandle = null;
-                    }
-                    reject(new Error(`Open queue '${queueName}' failed: MQCC=${err.mqcc}, MQRC=${err.mqrc}, Message=${err.message}`));
+                    reject(this.mqError(`Cannot open ${queueName}`, err));
                 } else {
-                    this.log(`✅ Opened queue: ${queueName}`);
                     resolve({ hObj, name: queueName });
                 }
             });
@@ -918,395 +721,6 @@ export class IBMMQProvider implements IMQProvider {
                 }
             });
         });
-    }
-
-    /**
-     * Get queue depth using correct IBM MQ inquiry pattern from reference implementation
-     */
-    private async getQueueDepthSimple(queueName: string): Promise<number> {
-        let openedQ: { hObj: mq.MQObject; name: string } | null = null;
-        try {
-            this.log(`🔍 Real depth inquiry for queue: ${queueName}`);
-
-            // Open queue for inquire using reference pattern
-            openedQ = await this.openQueue(queueName, mq.MQC.MQOO_INQUIRE | mq.MQC.MQOO_FAIL_IF_QUIESCING);
-
-            return new Promise((resolve, reject) => {
-                // Use correct MQAttr pattern from reference implementation
-                const selectors = [new mq.MQAttr(mq.MQC.MQIA_CURRENT_Q_DEPTH)];
-
-                // @ts-ignore - IBM MQ types are incorrect
-                mq.Inq(openedQ!.hObj, selectors, (err: any, jsSelectors: any[]) => {
-                    if (err) {
-                        if (err.mqrc === 2035) { // MQRC_NOT_AUTHORIZED
-                            this.log(`⚠️ Not authorized to inquire queue depth: ${queueName}`);
-                            resolve(0); // Return 0 for unauthorized queues
-                        } else {
-                            reject(new Error(`Failed to get depth for queue ${queueName}: MQCC=${err.mqcc}, MQRC=${err.mqrc}, Message=${err.message}`));
-                        }
-                    } else {
-                        const depth = jsSelectors[0].value as number;
-                        this.log(`✅ Real depth inquiry successful: ${queueName} = ${depth} messages`);
-                        resolve(depth);
-                    }
-                });
-            });
-        } catch (err) {
-            if (err instanceof Error && 'mqrc' in err) {
-                const mqErr = err as any;
-                if (mqErr.mqrc === 2035) { // MQRC_NOT_AUTHORIZED
-                    this.log(`⚠️ Not authorized to access queue: ${queueName}`);
-                    return 0; // Return 0 for unauthorized queues
-                }
-            }
-            this.log(`❌ Error in real depth inquiry for ${queueName}: ${(err as Error).message}`);
-            return 0;
-        } finally {
-            if (openedQ && openedQ.hObj) {
-                try {
-                    await this.closeObject(openedQ.hObj, queueName);
-                } catch (closeErr) {
-                    this.log(`⚠️ Error closing queue ${queueName} after depth inquiry: ${(closeErr as Error).message}`);
-                }
-            }
-        }
-    }
-
-    /**
-     * PCF Queue Depth Detection - Core method for reliable depth checking
-     */
-    private async getQueueDepthPCF(queueName: string): Promise<number> {
-        try {
-            this.log(`🔍 PCF depth inquiry for queue: ${queueName}`);
-
-            // Open the queue for inquiry
-            const mqOd = new mq.MQOD();
-            mqOd.ObjectName = queueName;
-            mqOd.ObjectType = mq.MQC.MQOT_Q;
-
-            const openOptions = mq.MQC.MQOO_INQUIRE | mq.MQC.MQOO_FAIL_IF_QUIESCING;
-
-            let hObj: mq.MQObject | null = null;
-            try {
-                hObj = await new Promise<mq.MQObject>((resolve, reject) => {
-                    const timeout = setTimeout(() => {
-                        reject(new Error('PCF inquiry open timeout'));
-                    }, 3000);
-
-                    // @ts-ignore - IBM MQ types are incorrect
-                    mq.Open(this.connectionHandle!, mqOd, openOptions, function(err: any, obj: mq.MQObject) {
-                        clearTimeout(timeout);
-                        if (err) {
-                            reject(new Error(`Error opening queue for PCF inquiry: ${err.message} (MQRC: ${err.mqrc})`));
-                        } else {
-                            resolve(obj);
-                        }
-                    });
-                });
-
-                this.log(`✅ Queue opened for PCF inquiry: ${queueName}`);
-
-                // Use mq.Inq to get queue attributes including current depth
-                // Try different approaches for getting queue depth
-                const selectors = [mq.MQC.MQIA_CURRENT_Q_DEPTH];
-
-                const result = await new Promise<number>((resolve, reject) => {
-                    const timeout = setTimeout(() => {
-                        this.log(`⏰ PCF inquiry timeout for queue: ${queueName}`);
-                        reject(new Error('PCF inquiry timeout'));
-                    }, 2000);
-
-                    try {
-                        // @ts-ignore - IBM MQ types are incorrect
-                        mq.Inq(hObj, selectors, function(err: any, _selectors: any, intAttrs: any, _charAttrs: any) {
-                            clearTimeout(timeout);
-                            if (err) {
-                                reject(new Error(`PCF inquiry failed: ${err.message} (MQRC: ${err.mqrc || 'unknown'})`));
-                            } else {
-                                // Debug: Log the raw response to understand the structure
-                                console.log(`[DEBUG] PCF Response for ${queueName}:`);
-                                console.log(`  selectors:`, _selectors);
-                                console.log(`  intAttrs:`, intAttrs);
-                                console.log(`  charAttrs:`, _charAttrs);
-                                console.log(`  intAttrs type:`, typeof intAttrs);
-                                console.log(`  intAttrs length:`, intAttrs ? intAttrs.length : 'null');
-
-                                // Try different ways to extract the depth
-                                let depth = 0;
-
-                                if (Array.isArray(intAttrs) && intAttrs.length > 0) {
-                                    depth = intAttrs[0];
-                                    console.log(`[DEBUG] Using intAttrs[0]: ${depth}`);
-                                } else if (intAttrs && typeof intAttrs === 'object') {
-                                    // Maybe it's an object with properties
-                                    console.log(`[DEBUG] intAttrs object keys:`, Object.keys(intAttrs));
-                                    if (intAttrs.hasOwnProperty(mq.MQC.MQIA_CURRENT_Q_DEPTH)) {
-                                        depth = intAttrs[mq.MQC.MQIA_CURRENT_Q_DEPTH];
-                                        console.log(`[DEBUG] Using intAttrs[MQIA_CURRENT_Q_DEPTH]: ${depth}`);
-                                    } else if (intAttrs.value !== undefined) {
-                                        depth = intAttrs.value;
-                                        console.log(`[DEBUG] Using intAttrs.value: ${depth}`);
-                                    }
-                                } else if (typeof intAttrs === 'number') {
-                                    depth = intAttrs;
-                                    console.log(`[DEBUG] Using intAttrs directly: ${depth}`);
-                                }
-
-                                console.log(`[DEBUG] Final depth value: ${depth}`);
-                                resolve(depth);
-                            }
-                        });
-                    } catch (syncError) {
-                        clearTimeout(timeout);
-                        reject(syncError);
-                    }
-                });
-
-                this.log(`✅ PCF inquiry successful: ${queueName} depth = ${result}`);
-                return result;
-            } finally {
-                // Close the queue if it was opened
-                if (hObj) {
-                    await new Promise<void>((resolve) => {
-                        // @ts-ignore - IBM MQ types are incorrect
-                        mq.Close(hObj, 0, function(err: any) {
-                            if (err) {
-                                console.error(`Warning: Error closing queue after PCF inquiry: ${err.message}`);
-                            }
-                            resolve();
-                        });
-                    });
-                }
-            }
-        } catch (error) {
-            this.log(`❌ Error in PCF depth inquiry for ${queueName}: ${(error as Error).message}`);
-            return -1; // Return -1 to indicate PCF failed
-        }
-    }
-
-    /**
-     * Get additional queue properties using inquiry
-     */
-    private async getQueuePropertiesInquiry(queueName: string): Promise<Partial<QueueProperties>> {
-        try {
-            // For now, return basic properties
-            // In a full implementation, this would use PCF to get more detailed properties
-            return {
-                maxDepth: 5000,
-                type: 'Local'
-            };
-        } catch (error) {
-            this.log(`❌ Error getting queue properties inquiry for ${queueName}: ${(error as Error).message}`);
-            return {
-                maxDepth: 5000,
-                type: 'Local'
-            };
-        }
-    }
-
-    /**
-     * Browse messages using correct IBM MQ pattern from reference implementation
-     */
-    private async browseMessagesWithTimeout(queueName: string, limit: number): Promise<Message[]> {
-        let openedQ: { hObj: mq.MQObject; name: string } | null = null;
-        const messages: Message[] = [];
-
-        try {
-            this.log(`🔍 Browsing ${limit} messages from ${queueName} using reference pattern`);
-
-            // Open queue for browsing using reference pattern
-            openedQ = await this.openQueue(queueName, mq.MQC.MQOO_INPUT_SHARED | mq.MQC.MQOO_BROWSE | mq.MQC.MQOO_FAIL_IF_QUIESCING);
-
-            // Browse messages using the reference implementation pattern with MQMD extraction
-            for (let i = 0; i < limit; i++) {
-                try {
-                    const browseGmoOption = i === 0 ? mq.MQC.MQGMO_BROWSE_FIRST : mq.MQC.MQGMO_BROWSE_NEXT;
-                    const messageResult = await this.internalGetMessageWithMQMD(
-                        openedQ.hObj,
-                        browseGmoOption | mq.MQC.MQGMO_FAIL_IF_QUIESCING,
-                        queueName,
-                        "Browse"
-                    );
-
-                    if (messageResult === null) {
-                        // No more messages
-                        this.log(`📭 No more messages to browse in ${queueName}`);
-                        break;
-                    }
-
-                    const { content: messageContent, mqmd } = messageResult;
-
-                    // Extract real timestamp from MQMD
-                    const realTimestamp = this.convertMQMDTimestamp(mqmd.PutDate, mqmd.PutTime);
-
-                    // Extract correlation ID from MQMD (convert from Buffer to hex string if present)
-                    let correlationId = '';
-                    if (mqmd.CorrelId && mqmd.CorrelId.length > 0) {
-                        // Check if CorrelId contains non-zero bytes
-                        const hasData = mqmd.CorrelId.some((byte: number) => byte !== 0);
-                        if (hasData) {
-                            correlationId = mqmd.CorrelId.toString('hex').toUpperCase();
-                        }
-                    }
-
-                    // Create message object from browsed content with real MQMD data
-                    const message: Message = {
-                        id: `MSG_${i + 1}_${Date.now()}`, // Generate unique ID for UI purposes
-                        correlationId: correlationId,
-                        timestamp: realTimestamp, // Use real IBM MQ timestamp
-                        payload: messageContent,
-                        properties: {
-                            format: mqmd.Format || 'MQSTR',
-                            persistence: mqmd.Persistence || 1,
-                            priority: mqmd.Priority || 5,
-                            messageId: mqmd.MsgId ? mqmd.MsgId.toString('hex').toUpperCase() : '',
-                            replyToQueue: mqmd.ReplyToQ || '',
-                            replyToQueueManager: mqmd.ReplyToQMgr || '',
-                            putDate: mqmd.PutDate,
-                            putTime: mqmd.PutTime,
-                            encoding: mqmd.Encoding,
-                            codedCharSetId: mqmd.CodedCharSetId
-                        }
-                    };
-
-                    messages.push(message);
-                    this.log(`✅ Browsed message ${i + 1} (${realTimestamp.toISOString()}): ${messageContent.substring(0, 50)}...`);
-                } catch (error) {
-                    if (error instanceof Error && 'mqrc' in error) {
-                        const mqErr = error as any;
-                        if (mqErr.mqrc === 2033) { // MQRC_NO_MSG_AVAILABLE
-                            this.log(`📭 No more messages available in ${queueName}`);
-                            break;
-                        }
-                    }
-                    this.log(`❌ Error browsing message ${i + 1}: ${(error as Error).message}`);
-                    break;
-                }
-            }
-
-            this.log(`✅ Successfully browsed ${messages.length} real messages from ${queueName}`);
-            return messages;
-
-        } catch (error) {
-            this.log(`❌ Error in message browsing: ${(error as Error).message}`);
-            return [];
-        } finally {
-            if (openedQ && openedQ.hObj) {
-                try {
-                    await this.closeObject(openedQ.hObj, queueName);
-                } catch (closeErr) {
-                    this.log(`⚠️ Error closing queue ${queueName} after browse: ${(closeErr as Error).message}`);
-                }
-            }
-        }
-    }
-
-    /**
-     * Internal get message function from reference implementation
-     * Returns both message content and MQMD data for timestamp extraction
-     */
-    private async internalGetMessage(
-        hObj: mq.MQObject,
-        gmoOptions: number,
-        queueNameHint: string = "queue",
-        operationHint: string = "Get"
-    ): Promise<string | null> {
-        const mqmd = new mq.MQMD();
-        const gmo = new mq.MQGMO();
-        gmo.Options = gmoOptions;
-        gmo.WaitInterval = 0; // Default to NO_WAIT
-
-        // Max message length to retrieve - adjust as needed
-        const MAX_MSG_LEN = 4 * 1024 * 1024; // 4MB
-        const buffer = Buffer.alloc(MAX_MSG_LEN);
-
-        try {
-            // @ts-ignore - IBM MQ types are incorrect
-            const length = mq.GetSync(hObj, mqmd, gmo, buffer) as number;
-            if (length !== undefined && length > 0) {
-                const message = buffer.toString('utf8', 0, length);
-                this.log(`${operationHint} message from ${queueNameHint} (${length} bytes): ${message.substring(0, 50)}...`);
-                return message;
-            } else {
-                this.log(`No messages available on ${queueNameHint} for ${operationHint}.`);
-                return null;
-            }
-        } catch (err) {
-            if (err instanceof Error && 'mqrc' in err) {
-                const mqErr = err as any;
-                if (mqErr.mqrc === 2033) { // MQRC_NO_MSG_AVAILABLE
-                    this.log(`No messages available on ${queueNameHint} for ${operationHint}.`);
-                    return null;
-                } else if (mqErr.mqrc === 2079) { // MQRC_TRUNCATED_MSG_ACCEPTED
-                    const message = buffer.toString('utf8');
-                    this.log(`${operationHint} message from ${queueNameHint} (TRUNCATED): ${message.substring(0, 50)}...`);
-                    return message;
-                } else {
-                    throw new Error(`${operationHint} message from ${queueNameHint} failed: MQCC=${mqErr.mqcc}, MQRC=${mqErr.mqrc}, Message=${mqErr.message}`);
-                }
-            } else {
-                throw err;
-            }
-        }
-    }
-
-    /**
-     * Internal get message function with MQMD data extraction for timestamp handling
-     * Returns both message content and MQMD data
-     */
-    private async internalGetMessageWithMQMD(
-        hObj: mq.MQObject,
-        gmoOptions: number,
-        queueNameHint: string = "queue",
-        operationHint: string = "Get"
-    ): Promise<{ content: string; mqmd: any } | null> {
-        const mqmd = new mq.MQMD();
-        const gmo = new mq.MQGMO();
-        gmo.Options = gmoOptions;
-        gmo.WaitInterval = 0; // Default to NO_WAIT
-
-        // Max message length to retrieve - adjust as needed
-        const MAX_MSG_LEN = 4 * 1024 * 1024; // 4MB
-        const buffer = Buffer.alloc(MAX_MSG_LEN);
-
-        try {
-            // @ts-ignore - IBM MQ types are incorrect
-            const length = mq.GetSync(hObj, mqmd, gmo, buffer) as number;
-            if (length !== undefined && length > 0) {
-                const message = buffer.toString('utf8', 0, length);
-                this.log(`${operationHint} message from ${queueNameHint} (${length} bytes): ${message.substring(0, 50)}...`);
-
-                // Log MQMD timestamp information for debugging
-                this.log(`📅 MQMD PutDate: ${mqmd.PutDate}, PutTime: ${mqmd.PutTime}`);
-
-                return {
-                    content: message,
-                    mqmd: mqmd
-                };
-            } else {
-                this.log(`No messages available on ${queueNameHint} for ${operationHint}.`);
-                return null;
-            }
-        } catch (err) {
-            if (err instanceof Error && 'mqrc' in err) {
-                const mqErr = err as any;
-                if (mqErr.mqrc === 2033) { // MQRC_NO_MSG_AVAILABLE
-                    this.log(`No messages available on ${queueNameHint} for ${operationHint}.`);
-                    return null;
-                } else if (mqErr.mqrc === 2079) { // MQRC_TRUNCATED_MSG_ACCEPTED
-                    const message = buffer.toString('utf8');
-                    this.log(`${operationHint} message from ${queueNameHint} (TRUNCATED): ${message.substring(0, 50)}...`);
-                    return {
-                        content: message,
-                        mqmd: mqmd
-                    };
-                } else {
-                    throw new Error(`${operationHint} message from ${queueNameHint} failed: MQCC=${mqErr.mqcc}, MQRC=${mqErr.mqrc}, Message=${mqErr.message}`);
-                }
-            } else {
-                throw err;
-            }
-        }
     }
 
     /**
@@ -1394,788 +808,126 @@ export class IBMMQProvider implements IMQProvider {
 
 
 
-    /**
-     * Get known queues from connection profile as fallback
-     */
-    private getKnownQueuesFromProfile(filter?: string): string[] {
-        if (!this.connectionParams || !this.connectionParams.knownQueues) {
-            this.log(`📋 No known queues configured in connection profile`);
-            return [];
+    /** Reads a queue by opening it, which needs no admin rights. */
+    private async inquireQueue(queueName: string): Promise<Map<number, PcfValue>> {
+        const { hObj } = await this.openQueue(queueName, mq.MQC.MQOO_INQUIRE | mq.MQC.MQOO_FAIL_IF_QUIESCING);
+        try {
+            const inquire = async (ids: number[]) => {
+                const found = await new Promise<any[]>((resolve, reject) => {
+                    mq.Inq(hObj, ids.map(id => new mq.MQAttr(id)), (err: any, attributes: any[]) =>
+                        err ? reject(this.mqError(`Cannot read the attributes of ${queueName}`, err)) : resolve(attributes));
+                });
+                return found.map(a => [a.selector, a.value] as [number, PcfValue]);
+            };
+
+            // The type decides which attributes exist, and asking for others fails
+            const values = new Map(await inquire([PCF.IA_Q_TYPE, PCF.CA_Q_NAME, PCF.CA_Q_DESC, PCF.IA_DEF_PERSISTENCE, PCF.IA_DEF_PRIORITY]));
+            const type = values.get(PCF.IA_Q_TYPE);
+            if (type === PCF.QT_LOCAL && String(values.get(PCF.CA_Q_NAME)).trim() !== queueName) {
+                // Opening a model queue creates a temporary queue from it
+                values.set(PCF.IA_Q_TYPE, PCF.QT_MODEL);
+            } else {
+                const more = type === PCF.QT_LOCAL ? [PCF.IA_CURRENT_Q_DEPTH, PCF.IA_MAX_Q_DEPTH, PCF.IA_USAGE]
+                    : type === PCF.QT_REMOTE ? [PCF.CA_REMOTE_Q_NAME, PCF.CA_REMOTE_Q_MGR_NAME, PCF.CA_XMIT_Q_NAME]
+                    : type === PCF.QT_ALIAS ? [PCF.CA_BASE_Q_NAME] : [];
+                (more.length > 0 ? await inquire(more) : []).forEach(([id, value]) => values.set(id, value));
+            }
+            values.set(PCF.CA_Q_NAME, queueName);
+            return values;
+        } finally {
+            await this.closeObject(hObj, queueName).catch(() => undefined);
         }
-
-        const knownQueues = this.connectionParams.knownQueues;
-        this.log(`📋 Found ${knownQueues.length} known queues in profile: [${knownQueues.join(', ')}]`);
-
-        // Apply filter if provided
-        if (filter && filter !== '*') {
-            const filteredQueues = knownQueues.filter(queueName =>
-                queueName.toLowerCase().includes(filter.toLowerCase())
-            );
-            this.log(`📋 Filtered to ${filteredQueues.length} queues matching filter '${filter}': [${filteredQueues.join(', ')}]`);
-            return filteredQueues;
-        }
-
-        return knownQueues;
     }
 
-    /**
-     * Pure dynamic queue discovery - NO hardcoded fallbacks
-     * Returns only what can be actually discovered from the Queue Manager
-     */
-    private async discoverQueuesUsingRealPCF(filter: string = '*'): Promise<string[]> {
+    /** Like inquireQueue, but a queue that cannot be read is described by the reason. */
+    private async describeQueue(name: string): Promise<QueueInfo> {
         try {
-            this.log(`🔍 Starting pure dynamic queue discovery with filter: ${filter}`);
-
-            // Try to discover queues dynamically
-            const discoveredQueues = await this.inquireQueueNames(filter);
-
-            this.log(`📋 Dynamic discovery found ${discoveredQueues.length} queues: [${discoveredQueues.join(', ')}]`);
-
-            if (discoveredQueues.length === 0) {
-                this.log(`⚠️ No queues discovered - this may indicate authorization issues or no queues exist in the Queue Manager`);
-            }
-
-            return discoveredQueues;
-
+            return toQueueInfo(await this.inquireQueue(name));
         } catch (error) {
-            // Propagate stale connection errors so the user gets a clear message
-            const mqError = error as any;
-            if (mqError.mqrc === 2018) { // MQRC_HCONN_ERROR
+            if (!this.isConnected()) {
                 throw error;
             }
-            this.log(`❌ Error in dynamic queue discovery: ${(error as Error).message}`);
-            return [];
+            const mqrc = (error as any).mqrc;
+            return { name, unreadable: mqrc === 2085 ? 'does not exist (reason 2085)' : mqrc === NOT_AUTHORIZED ? 'not authorised (reason 2035)' : `cannot be read (reason ${mqrc ?? 'unknown'})` };
         }
     }
 
-    /**
-     * Queue discovery using user-accessible methods (no admin privileges required)
-     */
-    private async inquireQueueNames(filter: string = '*'): Promise<string[]> {
-        this.log(`🔍 Starting user-accessible queue discovery with filter: ${filter}`);
+    /** Asks the command server for every queue. Its own SYSTEM queues are left out. */
+    private async inquireAllQueues(): Promise<QueueInfo[]> {
+        const queues = new Map<string, QueueInfo>();
+        for (const reply of await this.sendCommand(buildQueueInquiry(PCF.CMD_INQUIRE_Q, '*'))) {
+            if (reply.compCode === 0 && reply.values.has(PCF.IA_Q_TYPE)) {
+                const queue = toQueueInfo(reply.values);
+                queues.set(queue.name, queue);
+            }
+        }
+        // Names need fewer rights than details, so this finds the queues left out above
+        for (const reply of await this.sendCommand(buildQueueInquiry(PCF.CMD_INQUIRE_Q_NAMES, '*'))) {
+            for (const name of (reply.values.get(PCF.CACF_Q_NAMES) as string[] | undefined) ?? []) {
+                if (!queues.has(name) && !name.startsWith('SYSTEM.') && !name.startsWith(REPLY_PREFIX)) {
+                    queues.set(name, await this.describeQueue(name));
+                }
+            }
+        }
+        return [...queues.values()].filter(({ name }) => !name.startsWith('SYSTEM.') && !name.startsWith(REPLY_PREFIX));
+    }
 
+    /** Sends an admin command and collects its replies up to the last one. */
+    private async sendCommand(command: Buffer): Promise<PcfMessage[]> {
+        const output = mq.MQC.MQOO_OUTPUT | mq.MQC.MQOO_FAIL_IF_QUIESCING;
+        const commandQueue = await this.openQueue('SYSTEM.ADMIN.COMMAND.QUEUE', output);
+        let replyQueue: any;
         try {
-            // Try PCF discovery (MQCMD_INQUIRE_Q_NAMES first, then MQCMD_INQUIRE_Q)
-            return await this.tryPCFDiscovery(filter);
-        } catch (pcfError) {
-            if (pcfError instanceof Error && 'mqrc' in pcfError) {
-                const mqErr = pcfError as any;
-                // Stale connection - propagate up so user gets a clear error message
-                if (mqErr.mqrc === 2018) { // MQRC_HCONN_ERROR
-                    throw pcfError;
-                }
-                if (mqErr.mqrc === 2035) { // MQRC_NOT_AUTHORIZED
-                    this.log(`⚠️ No admin access for PCF commands, using alternative discovery method`);
-                    return await this.discoverQueuesWithoutAdmin(filter);
-                }
-            }
-            this.log(`⚠️ PCF discovery failed: ${(pcfError as Error).message}`);
-            return await this.discoverQueuesWithoutAdmin(filter);
-        }
-    }
-
-    /**
-     * Try PCF discovery - attempts MQCMD_INQUIRE_Q_NAMES first (lighter, less restrictive),
-     * then falls back to MQCMD_INQUIRE_Q if needed.
-     */
-    private async tryPCFDiscovery(filter: string): Promise<string[]> {
-        // Validate connection is still alive before attempting PCF commands
-        if (!this.isConnected()) {
-            throw Object.assign(new Error('Connection handle is invalid - please reconnect'), { mqrc: 2018 });
-        }
-
-        // First try MQCMD_INQUIRE_Q_NAMES - requires only queue-manager-level +dsp authority
-        // (same approach used by Java-based MQ tools like MQAdminTool)
-        try {
-            const names = await this.tryPCFInquireQueueNames(filter);
-            if (names.length > 0) {
-                return names;
-            }
-        } catch (namesError) {
-            // If connection went stale during the attempt, don't bother with fallback
-            if (!this.isConnected()) {
-                throw Object.assign(new Error('Connection lost during queue discovery - please reconnect'), { mqrc: 2018 });
-            }
-            this.log(`⚠️ MQCMD_INQUIRE_Q_NAMES failed: ${(namesError as Error).message}, falling back to MQCMD_INQUIRE_Q`);
-        }
-
-        // Fall back to MQCMD_INQUIRE_Q - requires per-queue +dsp authority
-        return await this.tryPCFInquireQ(filter);
-    }
-
-    /**
-     * Try PCF discovery using MQCMD_INQUIRE_Q_NAMES (Command Code: 18)
-     * This command only requires +dsp on the queue manager object (not per-queue),
-     * making it work for users with basic PCF access but without per-queue display authority.
-     * Returns a simple list of queue names.
-     */
-    private async tryPCFInquireQueueNames(filter: string): Promise<string[]> {
-        this.log(`🔍 Attempting PCF MQCMD_INQUIRE_Q_NAMES (lightweight discovery)`);
-
-        let hCmdQ: { hObj: mq.MQObject; name: string } | null = null;
-        let hReplyQ: { hObj: mq.MQObject; name: string } | null = null;
-
-        try {
-            // A. Open Command Queue
-            const commandQueueName = "SYSTEM.ADMIN.COMMAND.QUEUE";
-            hCmdQ = await this.openQueue(commandQueueName, mq.MQC.MQOO_OUTPUT | mq.MQC.MQOO_FAIL_IF_QUIESCING);
-
-            // B. Open Model Queue to get a Dynamic Reply Queue
-            const replyOd = new mq.MQOD();
-            replyOd.ObjectName = "SYSTEM.DEFAULT.MODEL.QUEUE";
-            replyOd.DynamicQName = `TEMP.REPLY.${Date.now()}`;
-            replyOd.ObjectType = mq.MQC.MQOT_Q;
-
-            const replyHObj = await new Promise<mq.MQObject>((resolve, reject) => {
-                // @ts-ignore - IBM MQ types are incorrect
-                mq.Open(this.connectionHandle!, replyOd, mq.MQC.MQOO_INPUT_EXCLUSIVE, (err: any, hObj: mq.MQObject) => {
-                    if (err) {
-                        reject(new Error(`Failed to create dynamic reply queue: MQCC=${err.mqcc}, MQRC=${err.mqrc}, Message=${err.message}`));
-                    } else {
-                        resolve(hObj);
-                    }
-                });
-            });
-
-            const actualReplyQName = replyOd.ObjectName.trim();
-            hReplyQ = { hObj: replyHObj, name: actualReplyQName };
-            this.log(`✅ Created dynamic reply queue: ${actualReplyQName}`);
-
-            // C. Build and send PCF MQCMD_INQUIRE_Q_NAMES command
-            const pcfMessage = this.buildPCFInquireQueueNamesCommand(filter);
-            await this.sendProperPCFCommand(hCmdQ.hObj, pcfMessage, actualReplyQName);
-
-            // D. Parse the response - MQCMD_INQUIRE_Q_NAMES returns a single response with a string list
-            const queueNames = await this.parsePCFQueueNamesResponse(hReplyQ.hObj);
-            this.log(`✅ PCF MQCMD_INQUIRE_Q_NAMES returned ${queueNames.length} queues`);
-
-            return queueNames;
-
-        } finally {
-            if (hReplyQ && hReplyQ.hObj) {
-                try {
-                    await this.closeObject(hReplyQ.hObj, hReplyQ.name);
-                } catch (closeErr) {
-                    this.log(`⚠️ Error closing reply queue: ${(closeErr as Error).message}`);
-                }
-            }
-            if (hCmdQ && hCmdQ.hObj) {
-                try {
-                    await this.closeObject(hCmdQ.hObj, hCmdQ.name);
-                } catch (closeErr) {
-                    this.log(`⚠️ Error closing command queue: ${(closeErr as Error).message}`);
-                }
-            }
-        }
-    }
-
-    /**
-     * Try PCF discovery using MQCMD_INQUIRE_Q (Command Code: 13)
-     * This command requires +dsp on each individual queue object.
-     * Returns detailed queue attributes but has stricter permission requirements.
-     */
-    private async tryPCFInquireQ(filter: string): Promise<string[]> {
-        this.log(`🔍 Attempting PCF MQCMD_INQUIRE_Q with admin access`);
-
-        let hCmdQ: { hObj: mq.MQObject; name: string } | null = null;
-        let hReplyQ: { hObj: mq.MQObject; name: string } | null = null;
-
-        try {
-            // A. Open Command Queue (requires admin access)
-            const commandQueueName = "SYSTEM.ADMIN.COMMAND.QUEUE";
-            hCmdQ = await this.openQueue(commandQueueName, mq.MQC.MQOO_OUTPUT | mq.MQC.MQOO_FAIL_IF_QUIESCING);
-
-            // B. Open Model Queue to get a Dynamic Reply Queue
-            const replyOd = new mq.MQOD();
-            replyOd.ObjectName = "SYSTEM.DEFAULT.MODEL.QUEUE";
-            replyOd.DynamicQName = `TEMP.REPLY.${Date.now()}`;
-            replyOd.ObjectType = mq.MQC.MQOT_Q;
-
-            const replyHObj = await new Promise<mq.MQObject>((resolve, reject) => {
-                // @ts-ignore - IBM MQ types are incorrect
-                mq.Open(this.connectionHandle!, replyOd, mq.MQC.MQOO_INPUT_EXCLUSIVE, (err: any, hObj: mq.MQObject) => {
-                    if (err) {
-                        reject(new Error(`Failed to create dynamic reply queue: MQCC=${err.mqcc}, MQRC=${err.mqrc}, Message=${err.message}`));
-                    } else {
-                        resolve(hObj);
-                    }
-                });
-            });
-
-            const actualReplyQName = replyOd.ObjectName.trim();
-            hReplyQ = { hObj: replyHObj, name: actualReplyQName };
-            this.log(`✅ Created dynamic reply queue: ${actualReplyQName}`);
-
-            // C. Build and send PCF MQCMD_INQUIRE_Q command
-            const pcfMessage = this.buildProperPCFInquireQueuesCommand(filter);
-            await this.sendProperPCFCommand(hCmdQ.hObj, pcfMessage, actualReplyQName);
-
-            // D. Get and parse all responses from the reply queue
-            const queueNames = await this.parseAllPCFResponses(hReplyQ.hObj);
-            this.log(`✅ PCF MQCMD_INQUIRE_Q returned ${queueNames.length} queues`);
-
-            return queueNames;
-
-        } finally {
-            // Clean up queues
-            if (hReplyQ && hReplyQ.hObj) {
-                try {
-                    await this.closeObject(hReplyQ.hObj, hReplyQ.name);
-                } catch (closeErr) {
-                    this.log(`⚠️ Error closing reply queue: ${(closeErr as Error).message}`);
-                }
-            }
-            if (hCmdQ && hCmdQ.hObj) {
-                try {
-                    await this.closeObject(hCmdQ.hObj, hCmdQ.name);
-                } catch (closeErr) {
-                    this.log(`⚠️ Error closing command queue: ${(closeErr as Error).message}`);
-                }
-            }
-        }
-    }
-
-    /**
-     * Discover queues without admin privileges using PCF pattern-based discovery
-     * Uses A*, B*, C*... Z* patterns to discover all queues starting with each letter
-     */
-    private async discoverQueuesWithoutAdmin(filter: string = '*'): Promise<string[]> {
-        this.log(`🔍 Using pattern-based PCF queue discovery (non-admin method)`);
-
-        const discoveredQueues: string[] = [];
-        const seenQueues = new Set<string>();
-
-        // Generate all 26 letter patterns (A*, B*, C*, ..., Z*) plus numbers and special chars
-        const letterPatterns: string[] = [];
-        for (let i = 0; i < 26; i++) {
-            const letter = String.fromCharCode(65 + i); // A=65, B=66, etc.
-            letterPatterns.push(`${letter}*`);
-        }
-
-        // Add some common numeric and special patterns
-        const additionalPatterns = [
-            '0*', '1*', '2*', '3*', '4*', '5*', '6*', '7*', '8*', '9*', // Numbers
-            '_*', // Underscore
-            '*' // Catch-all as last resort
-        ];
-
-        const allPatterns = [...letterPatterns, ...additionalPatterns];
-
-        this.log(`🔍 Searching with ${allPatterns.length} patterns: ${allPatterns.slice(0, 5).join(', ')}...`);
-
-        // Try PCF discovery for each pattern
-        for (const pattern of allPatterns) {
-            try {
-                this.log(`🔍 Trying pattern: ${pattern}`);
-                const queuesForPattern = await this.discoverQueuesWithPCFPattern(pattern);
-
-                // Add discovered queues to our collection
-                for (const queueName of queuesForPattern) {
-                    if (!seenQueues.has(queueName)) {
-                        seenQueues.add(queueName);
-
-                        // Verify we can access the queue and get its depth
-                        try {
-                            const depth = await this.getQueueDepthSimple(queueName);
-                            if (depth !== null) {
-                                discoveredQueues.push(queueName);
-                                this.log(`✅ Discovered accessible queue: ${queueName} (depth: ${depth})`);
-                            } else {
-                                this.log(`⚠️ Queue ${queueName} exists but not authorized for depth inquiry`);
-                            }
-                        } catch (depthError) {
-                            this.log(`⚠️ Error checking depth for ${queueName}: ${(depthError as Error).message}`);
-                        }
-                    }
-                }
-
-                if (queuesForPattern.length > 0) {
-                    this.log(`📋 Pattern ${pattern} found ${queuesForPattern.length} queues`);
-                }
-
-            } catch (patternError) {
-                this.log(`⚠️ Pattern ${pattern} discovery failed: ${(patternError as Error).message}`);
-                // Continue with next pattern
-                continue;
-            }
-        }
-
-        // Apply filter if not wildcard
-        const filteredQueues = filter === '*'
-            ? discoveredQueues
-            : discoveredQueues.filter(queue =>
-                queue.toLowerCase().includes(filter.toLowerCase())
-            );
-
-        this.log(`📋 Pattern-based discovery found ${filteredQueues.length} accessible queues: [${filteredQueues.join(', ')}]`);
-        return filteredQueues;
-    }
-
-    /**
-     * Discover queues using PCF command with a specific pattern
-     */
-    private async discoverQueuesWithPCFPattern(pattern: string): Promise<string[]> {
-        this.log(`🔍 PCF pattern discovery for: ${pattern}`);
-
-        let hCmdQ: { hObj: mq.MQObject; name: string } | null = null;
-        let hReplyQ: { hObj: mq.MQObject; name: string } | null = null;
-
-        try {
-            // Try to open command queue (this might fail for non-admin users)
-            try {
-                const commandQueueName = "SYSTEM.ADMIN.COMMAND.QUEUE";
-                hCmdQ = await this.openQueue(commandQueueName, mq.MQC.MQOO_OUTPUT | mq.MQC.MQOO_FAIL_IF_QUIESCING);
-            } catch (cmdQueueError) {
-                // If we can't open command queue, fall back to direct pattern testing
-                this.log(`⚠️ Cannot access command queue for pattern ${pattern}, using direct testing`);
-                return await this.testPatternDirectly(pattern);
-            }
-
-            // Create dynamic reply queue
-            const replyOd = new mq.MQOD();
-            replyOd.ObjectName = "SYSTEM.DEFAULT.MODEL.QUEUE";
-            replyOd.DynamicQName = `TEMP.PATTERN.${Date.now()}`;
-            replyOd.ObjectType = mq.MQC.MQOT_Q;
-
-            const replyHObj = await new Promise<mq.MQObject>((resolve, reject) => {
-                // @ts-ignore - IBM MQ types are incorrect
-                mq.Open(this.connectionHandle!, replyOd, mq.MQC.MQOO_INPUT_EXCLUSIVE, (err: any, hObj: mq.MQObject) => {
-                    if (err) {
-                        reject(new Error(`Failed to create pattern reply queue: MQCC=${err.mqcc}, MQRC=${err.mqrc}, Message=${err.message}`));
-                    } else {
-                        resolve(hObj);
-                    }
-                });
-            });
-
-            const actualReplyQName = replyOd.ObjectName.trim();
-            hReplyQ = { hObj: replyHObj, name: actualReplyQName };
-            this.log(`✅ Created pattern reply queue: ${actualReplyQName}`);
-
-            // Build and send PCF command for this pattern
-            const pcfMessage = this.buildProperPCFInquireQueuesCommand(pattern);
-            await this.sendProperPCFCommand(hCmdQ.hObj, pcfMessage, actualReplyQName);
-
-            // Get and parse responses
-            const queueNames = await this.parseAllPCFResponses(hReplyQ.hObj);
-            this.log(`✅ PCF pattern ${pattern} returned ${queueNames.length} queues`);
-
-            return queueNames;
-
-        } finally {
-            // Clean up queues
-            if (hReplyQ && hReplyQ.hObj) {
-                try {
-                    await this.closeObject(hReplyQ.hObj, hReplyQ.name);
-                } catch (closeErr) {
-                    this.log(`⚠️ Error closing pattern reply queue: ${(closeErr as Error).message}`);
-                }
-            }
-            if (hCmdQ && hCmdQ.hObj) {
-                try {
-                    await this.closeObject(hCmdQ.hObj, hCmdQ.name);
-                } catch (closeErr) {
-                    this.log(`⚠️ Error closing command queue: ${(closeErr as Error).message}`);
-                }
-            }
-        }
-    }
-
-    /**
-     * Fallback method to test pattern directly by trying common queue names
-     */
-    private async testPatternDirectly(pattern: string): Promise<string[]> {
-        this.log(`🔍 Direct pattern testing for: ${pattern}`);
-
-        const discoveredQueues: string[] = [];
-        const patternPrefix = pattern.replace('*', '');
-
-        // Generate comprehensive queue names that match the pattern
-        const commonSuffixes = [
-            // Standard queue patterns
-            'EV.QUEUE.1', 'EV.QUEUE.2', 'EV.QUEUE.3', 'EV.QUEUE.4', 'EV.QUEUE.5',
-            'EV.QUEUE.6', 'EV.QUEUE.7', 'EV.QUEUE.8', 'EV.QUEUE.9', 'EV.QUEUE.10',
-            // Short patterns
-            'QUEUE.1', 'QUEUE.2', 'QUEUE.3', 'QUEUE.4', 'QUEUE.5',
-            'QUEUE', 'Q1', 'Q2', 'Q3', 'Q4', 'Q5',
-            // Application patterns
-            'APP.QUEUE.1', 'APP.QUEUE.2', 'APP.QUEUE.3',
-            'EST.QUEUE.1', 'EST.QUEUE.2', 'EST.QUEUE.3',
-            'ATA.QUEUE.1', 'ATA.QUEUE.2', 'ATA.QUEUE.3',
-            // Functional patterns
-            'INPUT', 'OUTPUT', 'REQUEST', 'REPLY',
-            'INPUT.QUEUE', 'OUTPUT.QUEUE', 'REQUEST.QUEUE', 'REPLY.QUEUE',
-            // System patterns
-            'LOCAL.QUEUE', 'REMOTE.QUEUE', 'MODEL.QUEUE',
-            'DEFAULT.LOCAL.QUEUE', 'DEFAULT.REMOTE.QUEUE',
-            'YSTEM.DEFAULT.LOCAL.QUEUE', 'YSTEM.ADMIN.COMMAND.QUEUE',
-            // Additional common patterns
-            'B.QUEUE.1', 'B.QUEUE.2', 'B.QUEUE.3',
-            'AMPLE.QUEUE.1', 'AMPLE.QUEUE.2', 'AMPLE.QUEUE.3'
-        ];
-
-        for (const suffix of commonSuffixes) {
-            const queueName = `${patternPrefix}${suffix}`;
-
-            try {
-                // Try to open the queue to see if it exists
-                const q = await this.openQueue(queueName, mq.MQC.MQOO_INQUIRE | mq.MQC.MQOO_FAIL_IF_QUIESCING);
-
-                if (q) {
-                    discoveredQueues.push(queueName);
-                    this.log(`✅ Direct test found queue: ${queueName}`);
-                    await this.closeObject(q.hObj, queueName);
-                }
-            } catch (err) {
-                if (err instanceof Error && 'mqrc' in err) {
-                    const mqErr = err as any;
-                    if (mqErr.mqrc === 2085) { // MQRC_UNKNOWN_OBJECT_NAME
-                        // Queue doesn't exist, continue
-                        continue;
-                    } else if (mqErr.mqrc === 2035) { // MQRC_NOT_AUTHORIZED
-                        // Not authorized, continue
-                        continue;
-                    }
-                }
-                // For other errors, continue
-                continue;
-            }
-        }
-
-        this.log(`📋 Direct pattern test for ${pattern} found ${discoveredQueues.length} queues`);
-        return discoveredQueues;
-    }
-
-    /**
-     * Build PCF MQCMD_INQUIRE_Q_NAMES command (Command Code: 18)
-     * Lighter-weight command that returns just queue names.
-     * Only requires +dsp authority on the queue manager object (not per-queue).
-     */
-    private buildPCFInquireQueueNamesCommand(filter: string): Buffer {
-        this.log(`🔧 Building PCF MQCMD_INQUIRE_Q_NAMES command with filter: ${filter}`);
-
-        const command = mq.MQC.MQCMD_INQUIRE_Q_NAMES; // Command Code: 18
-        const version = 3; // MQCFH_VERSION_3
-        const type = mq.MQC.MQCFT_COMMAND;
-        const parameterCount = 2; // MQCA_Q_NAME, MQIA_Q_TYPE
-
-        const bufferSize = 4096;
-        const buffer = Buffer.alloc(bufferSize);
-        let offset = 0;
-
-        // MQCFH (PCF Header) - 36 bytes (9 fields x 4 bytes)
-        buffer.writeInt32BE(type, offset); offset += 4;           // Type: MQCFT_COMMAND
-        buffer.writeInt32BE(36, offset); offset += 4;             // StrucLength: MQCFH is always 36 bytes
-        buffer.writeInt32BE(version, offset); offset += 4;        // Version: MQCFH_VERSION_3
-        buffer.writeInt32BE(command, offset); offset += 4;        // Command: MQCMD_INQUIRE_Q_NAMES (18)
-        buffer.writeInt32BE(1, offset); offset += 4;              // MsgSeqNumber
-        buffer.writeInt32BE(mq.MQC.MQCFC_LAST, offset); offset += 4; // Control
-        buffer.writeInt32BE(0, offset); offset += 4;              // CompCode: MQCC_OK
-        buffer.writeInt32BE(0, offset); offset += 4;              // Reason: MQRC_NONE
-        buffer.writeInt32BE(parameterCount, offset); offset += 4; // ParameterCount
-
-        // Parameter 1: MQCA_Q_NAME (MQCFST - String Parameter)
-        // MQCFST: Type(4) + StrucLength(4) + Parameter(4) + CodedCharSetId(4) + StringLength(4) + String(padded to 4-byte boundary)
-        const queueFilter = filter === '*' ? '*' : filter;
-        const stringLength = queueFilter.length;
-        const paddedStringLength = Math.ceil(stringLength / 4) * 4; // Pad to 4-byte boundary
-        const mqcfstStructLength = 20 + paddedStringLength; // 5 header fields (20 bytes) + padded string
-
-        buffer.writeInt32BE(mq.MQC.MQCFT_STRING, offset); offset += 4;  // Type: MQCFT_STRING (4)
-        buffer.writeInt32BE(mqcfstStructLength, offset); offset += 4;    // StrucLength
-        buffer.writeInt32BE(mq.MQC.MQCA_Q_NAME, offset); offset += 4;   // Parameter
-        buffer.writeInt32BE(0, offset); offset += 4;                     // CodedCharSetId: MQCCSI_DEFAULT (use QM default)
-        buffer.writeInt32BE(stringLength, offset); offset += 4;          // StringLength (actual, not padded)
-        buffer.write(queueFilter, offset, stringLength, 'ascii'); offset += paddedStringLength; // Write string + advance by padded length
-
-        // Parameter 2: MQIA_Q_TYPE (MQCFIN - Integer Parameter)
-        // MQCFIN: Type(4) + StrucLength(4) + Parameter(4) + Value(4) = 16 bytes
-        buffer.writeInt32BE(mq.MQC.MQCFT_INTEGER, offset); offset += 4;  // Type: MQCFT_INTEGER (3)
-        buffer.writeInt32BE(16, offset); offset += 4;                     // StrucLength
-        buffer.writeInt32BE(mq.MQC.MQIA_Q_TYPE, offset); offset += 4;   // Parameter
-        buffer.writeInt32BE(mq.MQC.MQQT_ALL, offset); offset += 4;      // Value
-
-        return buffer.subarray(0, offset);
-    }
-
-    /**
-     * Parse PCF response for MQCMD_INQUIRE_Q_NAMES command.
-     * The response contains a single message with an MQCFSL (string list) of queue names.
-     * Response parameter: MQCACF_Q_NAMES (3011)
-     */
-    private async parsePCFQueueNamesResponse(replyQueueHandle: mq.MQObject): Promise<string[]> {
-        const queueNames: string[] = [];
-
-        try {
-            const gmo = new mq.MQGMO();
-            gmo.Options = mq.MQC.MQGMO_WAIT | mq.MQC.MQGMO_NO_SYNCPOINT | mq.MQC.MQGMO_CONVERT | mq.MQC.MQGMO_FAIL_IF_QUIESCING;
-            gmo.WaitInterval = 5000;
-
-            const MAX_PCF_MSG_LEN = 1024 * 100; // 100KB buffer
-            const responseBuffer = Buffer.alloc(MAX_PCF_MSG_LEN);
-            const responseMd = new mq.MQMD();
-
-            // @ts-ignore - IBM MQ types are incorrect
-            const bytesRead = mq.GetSync(replyQueueHandle, responseMd, gmo, responseBuffer) as number;
-
-            if (bytesRead <= 36) {
-                this.log(`⚠️ MQCMD_INQUIRE_Q_NAMES response too short (${bytesRead} bytes)`);
-                return [];
-            }
-
-            const response = responseBuffer.subarray(0, bytesRead);
-
-            // Parse MQCFH header (36 bytes: 9 fields x 4 bytes)
-            // Fields: Type(0), StrucLength(4), Version(8), Command(12), MsgSeqNumber(16), Control(20), CompCode(24), Reason(28), ParameterCount(32)
-            const responseType = response.readInt32BE(0);
-            const responseCommand = response.readInt32BE(12);
-            const completionCode = response.readInt32BE(24);
-            const reasonCode = response.readInt32BE(28);
-            const paramCount = response.readInt32BE(32);
-
-            this.log(`📋 MQCMD_INQUIRE_Q_NAMES response: type=${responseType}, command=${responseCommand}, CC=${completionCode}, RC=${reasonCode}, params=${paramCount}`);
-
-            if (completionCode !== 0) {
-                this.log(`⚠️ MQCMD_INQUIRE_Q_NAMES failed with CC=${completionCode}, RC=${reasonCode}`);
-                return [];
-            }
-
-            // Parse parameters starting after the 36-byte MQCFH header
-            let offset = 36;
-            while (offset < bytesRead) {
-                if (offset + 16 > bytesRead) break;
-
-                const paramType = response.readInt32BE(offset);
-                const paramLength = response.readInt32BE(offset + 4);
-                const paramId = response.readInt32BE(offset + 8);
-
-                if (paramLength <= 0 || offset + paramLength > bytesRead) break;
-
-                // Look for MQCACF_Q_NAMES (3011) - this is an MQCFSL (string list)
-                // MQCFSL structure: Type(4) + Length(4) + Parameter(4) + CodedCharSetId(4) + Count(4) + StringLength(4) + Strings...
-                if (paramId === mq.MQC.MQCACF_Q_NAMES && paramType === mq.MQC.MQCFT_STRING_LIST) {
-                    const stringCount = response.readInt32BE(offset + 16);
-                    const stringLength = response.readInt32BE(offset + 20);
-
-                    this.log(`📋 Found MQCACF_Q_NAMES: ${stringCount} queue names, each ${stringLength} chars`);
-
-                    let strOffset = offset + 24; // After MQCFSL header fields
-                    for (let i = 0; i < stringCount; i++) {
-                        if (strOffset + stringLength > bytesRead) break;
-                        const name = response.toString('ascii', strOffset, strOffset + stringLength).trim();
-                        if (name.length > 0 && !name.startsWith('SYSTEM.')) {
-                            queueNames.push(name);
-                        }
-                        strOffset += stringLength;
-                    }
-                }
-
-                offset += paramLength;
-            }
-
-        } catch (error) {
-            if (error instanceof Error && 'mqrc' in error) {
-                const mqErr = error as any;
-                if (mqErr.mqrc === 2033) { // MQRC_NO_MSG_AVAILABLE
-                    this.log(`⚠️ No response received for MQCMD_INQUIRE_Q_NAMES`);
-                    return [];
-                }
-            }
-            this.log(`⚠️ Error parsing MQCMD_INQUIRE_Q_NAMES response: ${(error as Error).message}`);
-        }
-
-        return [...new Set(queueNames)];
-    }
-
-    /**
-     * Build proper PCF MQCMD_INQUIRE_Q command based on IBM MQ specifications
-     */
-    private buildProperPCFInquireQueuesCommand(filter: string): Buffer {
-        this.log(`🔧 Building proper PCF MQCMD_INQUIRE_Q command with filter: ${filter}`);
-
-        // Command: MQCMD_INQUIRE_Q (Command Code: 13)
-        const command = mq.MQC.MQCMD_INQUIRE_Q;
-        const version = 3; // MQCFH_VERSION_3
-        const type = mq.MQC.MQCFT_COMMAND;
-        const parameterCount = 3; // MQCA_Q_NAME, MQIA_Q_TYPE, MQIACF_Q_ATTRS
-
-        const bufferSize = 4096;
-        const buffer = Buffer.alloc(bufferSize);
-        let offset = 0;
-
-        // MQCFH (PCF Header) - 36 bytes (9 fields x 4 bytes)
-        buffer.writeInt32BE(type, offset); offset += 4;           // Type: MQCFT_COMMAND
-        buffer.writeInt32BE(36, offset); offset += 4;             // StrucLength: MQCFH is always 36 bytes
-        buffer.writeInt32BE(version, offset); offset += 4;        // Version: MQCFH_VERSION_3
-        buffer.writeInt32BE(command, offset); offset += 4;        // Command: MQCMD_INQUIRE_Q (13)
-        buffer.writeInt32BE(1, offset); offset += 4;              // MsgSeqNumber
-        buffer.writeInt32BE(mq.MQC.MQCFC_LAST, offset); offset += 4; // Control
-        buffer.writeInt32BE(0, offset); offset += 4;              // CompCode: MQCC_OK
-        buffer.writeInt32BE(0, offset); offset += 4;              // Reason: MQRC_NONE
-        buffer.writeInt32BE(parameterCount, offset); offset += 4; // ParameterCount
-
-        // Parameter 1: MQCA_Q_NAME (MQCFST - String Parameter)
-        // MQCFST: Type(4) + StrucLength(4) + Parameter(4) + CodedCharSetId(4) + StringLength(4) + String(padded to 4-byte boundary)
-        const queueFilter = filter === '*' ? '*' : filter;
-        const stringLength = queueFilter.length;
-        const paddedStringLength = Math.ceil(stringLength / 4) * 4; // Pad to 4-byte boundary
-        const mqcfstStructLength = 20 + paddedStringLength; // 5 header fields (20 bytes) + padded string
-
-        buffer.writeInt32BE(mq.MQC.MQCFT_STRING, offset); offset += 4;  // Type: MQCFT_STRING (4)
-        buffer.writeInt32BE(mqcfstStructLength, offset); offset += 4;    // StrucLength
-        buffer.writeInt32BE(mq.MQC.MQCA_Q_NAME, offset); offset += 4;   // Parameter
-        buffer.writeInt32BE(0, offset); offset += 4;                     // CodedCharSetId: MQCCSI_DEFAULT (use QM default)
-        buffer.writeInt32BE(stringLength, offset); offset += 4;          // StringLength (actual, not padded)
-        buffer.write(queueFilter, offset, stringLength, 'ascii'); offset += paddedStringLength; // Write string + advance by padded length
-
-        // Parameter 2: MQIA_Q_TYPE (MQCFIN - Integer Parameter)
-        // MQCFIN: Type(4) + StrucLength(4) + Parameter(4) + Value(4) = 16 bytes
-        buffer.writeInt32BE(mq.MQC.MQCFT_INTEGER, offset); offset += 4;  // Type: MQCFT_INTEGER (3)
-        buffer.writeInt32BE(16, offset); offset += 4;                     // StrucLength
-        buffer.writeInt32BE(mq.MQC.MQIA_Q_TYPE, offset); offset += 4;   // Parameter
-        buffer.writeInt32BE(mq.MQC.MQQT_ALL, offset); offset += 4;      // Value (all queue types)
-
-        // Parameter 3: MQIACF_Q_ATTRS (MQCFIL - Integer List Parameter)
-        // MQCFIL: Type(4) + StrucLength(4) + Parameter(4) + Count(4) + Values(N*4)
-        const attrs = [
-            mq.MQC.MQCA_Q_NAME,            // Always request the name explicitly
-            mq.MQC.MQIA_Q_TYPE,            // To know the type of each queue found
-            mq.MQC.MQIA_CURRENT_Q_DEPTH,   // Current depth
-            mq.MQC.MQCA_Q_DESC,            // Description
-            mq.MQC.MQIA_MAX_Q_DEPTH,       // Maximum depth
-            mq.MQC.MQIA_OPEN_INPUT_COUNT,  // Input handles
-            mq.MQC.MQIA_OPEN_OUTPUT_COUNT  // Output handles
-        ];
-
-        const attrStructLength = 16 + (attrs.length * 4); // Header (16 bytes) + array
-        buffer.writeInt32BE(mq.MQC.MQCFT_INTEGER_LIST, offset); offset += 4;  // Type: MQCFT_INTEGER_LIST (5)
-        buffer.writeInt32BE(attrStructLength, offset); offset += 4; // StrucLength
-        buffer.writeInt32BE(mq.MQC.MQIACF_Q_ATTRS, offset); offset += 4; // Parameter
-        buffer.writeInt32BE(attrs.length, offset); offset += 4;   // Count
-
-        for (const attr of attrs) {
-            buffer.writeInt32BE(attr, offset); offset += 4;
-        }
-
-        return buffer.subarray(0, offset);
-    }
-
-    /**
-     * Send proper PCF command to command queue
-     */
-    private async sendProperPCFCommand(commandQueueHandle: mq.MQObject, pcfMessage: Buffer, replyQueueName: string): Promise<void> {
-        return new Promise((resolve, reject) => {
-            const mqmd = new mq.MQMD();
-            mqmd.Format = mq.MQC.MQFMT_ADMIN; // or MQFMT_PCF if available
+            const od: any = new mq.MQOD();
+            od.ObjectName = 'SYSTEM.DEFAULT.MODEL.QUEUE';
+            od.DynamicQName = `${REPLY_PREFIX}*`;
+            od.ObjectType = mq.MQC.MQOT_Q;
+            replyQueue = await new Promise<any>((resolve, reject) =>
+                mq.Open(this.connectionHandle!, od, mq.MQC.MQOO_INPUT_EXCLUSIVE, (err: any, hObj: any) =>
+                    err ? reject(this.mqError('Cannot create a reply queue', err)) : resolve(hObj)));
+
+            const mqmd: any = new mq.MQMD();
+            mqmd.Format = mq.MQC.MQFMT_ADMIN;
             mqmd.MsgType = mq.MQC.MQMT_REQUEST;
-            mqmd.ReplyToQ = replyQueueName;
-            mqmd.ReplyToQMgr = ""; // Local QM
+            mqmd.Encoding = mq.MQC.MQENC_INTEGER_NORMAL; // the command is big-endian
+            mqmd.ReplyToQ = od.ObjectName.trim();
             mqmd.Persistence = mq.MQC.MQPER_NOT_PERSISTENT;
-
             const pmo = new mq.MQPMO();
             pmo.Options = mq.MQC.MQPMO_NO_SYNCPOINT | mq.MQC.MQPMO_FAIL_IF_QUIESCING;
+            await new Promise<void>((resolve, reject) =>
+                mq.Put(commandQueue.hObj, mqmd, pmo, command, (err: any) =>
+                    err ? reject(this.mqError('Cannot send a command to the queue manager', err)) : resolve()));
 
-            // @ts-ignore - IBM MQ types are incorrect
-            mq.Put(commandQueueHandle, mqmd, pmo, pcfMessage, (err: any) => {
-                if (err) {
-                    reject(new Error(`Failed to send PCF command: MQCC=${err.mqcc}, MQRC=${err.mqrc}, Message=${err.message}`));
-                } else {
-                    resolve();
-                }
-            });
-        });
-    }
-
-    /**
-     * Parse all PCF responses from reply queue
-     */
-    private async parseAllPCFResponses(replyQueueHandle: mq.MQObject): Promise<string[]> {
-        const queueNames: string[] = [];
-        let moreResponses = true;
-        let attempts = 0;
-        const maxAttempts = 100; // Allow for many responses
-
-        while (moreResponses && attempts < maxAttempts) {
-            attempts++;
-            try {
-                const gmo = new mq.MQGMO();
-                gmo.Options = mq.MQC.MQGMO_WAIT | mq.MQC.MQGMO_NO_SYNCPOINT | mq.MQC.MQGMO_CONVERT | mq.MQC.MQGMO_FAIL_IF_QUIESCING;
-                gmo.WaitInterval = 5000; // 5 seconds timeout
-
-                const MAX_PCF_MSG_LEN = 1024 * 100; // 100KB buffer for PCF response
-                const responseBuffer = Buffer.alloc(MAX_PCF_MSG_LEN);
-                const responseMd = new mq.MQMD();
-
-                // @ts-ignore - IBM MQ types are incorrect
-                const bytesRead = mq.GetSync(replyQueueHandle, responseMd, gmo, responseBuffer) as number;
-
-                if (bytesRead > 0) {
-                    // Parse PCF response
-                    const queueData = this.parsePCFQueueResponse(responseBuffer.subarray(0, bytesRead));
-                    if (queueData && queueData.name) {
-                        queueNames.push(queueData.name);
-                        this.log(`📋 Found queue: ${queueData.name} (type: ${queueData.type}, depth: ${queueData.currentDepth})`);
-                    }
-
-                    // Check if this is the last message in the sequence
-                    if (responseMd.MsgSeqNumber === 0 || attempts > 50) { // Safety limit
-                        moreResponses = false;
-                    }
-                } else {
-                    moreResponses = false;
-                }
-
-            } catch (error) {
-                if (error instanceof Error && 'mqrc' in error) {
-                    const mqErr = error as any;
-                    if (mqErr.mqrc === 2033) { // MQRC_NO_MSG_AVAILABLE
-                        moreResponses = false;
-                        break;
-                    }
-                }
-                this.log(`⚠️ Error reading PCF response ${attempts}: ${(error as Error).message}`);
-                moreResponses = false;
+            return await this.readReplies(replyQueue);
+        } finally {
+            if (replyQueue) {
+                await this.closeObject(replyQueue, 'reply queue').catch(() => undefined);
             }
-        }
-
-        // Remove duplicates and return
-        return [...new Set(queueNames)];
-    }
-
-    /**
-     * Parse individual PCF response message to extract queue data
-     */
-    private parsePCFQueueResponse(responseBuffer: Buffer): any {
-        try {
-            // Simple PCF response parsing - in production you'd use proper PCF parsing library
-            let offset = 0;
-
-            // Skip MQCFH header (36 bytes: 9 fields x 4 bytes)
-            offset += 36;
-
-            const queueData: any = {};
-
-            // Look for queue name in the response
-            // This is a simplified parser - proper implementation would parse PCF structures
-            const responseText = responseBuffer.toString('ascii');
-
-            // Extract queue name using pattern matching (simplified approach)
-            const queueNameMatch = responseText.match(/([A-Z][A-Z0-9._]{0,47})/);
-            if (queueNameMatch) {
-                queueData.name = queueNameMatch[1].trim();
-                queueData.type = 'Local'; // Default
-                queueData.currentDepth = 0; // Default
-            }
-
-            return queueData;
-        } catch (error) {
-            this.log(`⚠️ Error parsing PCF response: ${(error as Error).message}`);
-            return null;
+            await this.closeObject(commandQueue.hObj, 'command queue').catch(() => undefined);
         }
     }
 
-
-
-
-
+    private async readReplies(replyQueue: any): Promise<PcfMessage[]> {
+        const buffer = Buffer.alloc(MAX_BROWSE_BYTES);
+        const replies: PcfMessage[] = [];
+        let deadline = Date.now() + REPLY_WAIT_MS;
+        for (;;) {
+            const gmo = new mq.MQGMO();
+            gmo.Options = mq.MQC.MQGMO_NO_WAIT | mq.MQC.MQGMO_NO_SYNCPOINT | mq.MQC.MQGMO_CONVERT | mq.MQC.MQGMO_FAIL_IF_QUIESCING;
+            const read = this.getMessage(replyQueue, new mq.MQMD(), gmo, buffer);
+            if (read) {
+                const reply = parsePcf(buffer.subarray(0, read.length));
+                replies.push(reply);
+                if (reply.last) {
+                    return replies;
+                }
+                deadline = Date.now() + REPLY_WAIT_MS;
+            } else if (Date.now() > deadline) {
+                throw new Error('The queue manager did not answer. Check that its command server is running, or enter the queue names under Known Queues in the connection profile.');
+            } else {
+                // A get that waits would block the whole extension host
+                await new Promise(resolve => setTimeout(resolve, 20));
+            }
+        }
+    }
 }
