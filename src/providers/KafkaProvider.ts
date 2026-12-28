@@ -446,70 +446,15 @@ export class KafkaProvider implements IMQProvider {
         }
     }
 
-    /**
-     * Delete a specific message from a topic (not directly supported in Kafka)
-     * @param topicName Name of the topic
-     * @param messageId ID of the message to delete
-     */
+    /** Kafka has no way to remove a single message. */
+    public readonly supportsMessageDelete = false;
+
     public async deleteMessage(topicName: string, messageId: string): Promise<void> {
-        try {
-            this.checkConnection();
-            this.log(`Deleting message ${messageId} from topic: ${topicName}`);
-
-            // Kafka doesn't support deleting individual messages
-            // We can only simulate this by removing it from our cache
-
-            const topicCache = this.messageCache.get(topicName);
-            if (topicCache) {
-                if (topicCache.has(messageId)) {
-                    topicCache.delete(messageId);
-                    this.log(`Removed message ${messageId} from cache`);
-                } else {
-                    this.log(`Message ${messageId} not found in cache`, true);
-                }
-            } else {
-                this.log(`No cache found for topic: ${topicName}`, true);
-            }
-
-            this.log(`Note: In Kafka, messages cannot be physically deleted from topics`);
-        } catch (error) {
-            this.log(`Error deleting message: ${(error as Error).message}`, true);
-            throw error;
-        }
+        throw new Error('MQ Explorer cannot delete individual messages from Kafka');
     }
 
-    /**
-     * Delete multiple messages from a topic (not directly supported in Kafka)
-     * @param topicName Name of the topic
-     * @param messageIds Array of message IDs to delete
-     */
     public async deleteMessages(topicName: string, messageIds: string[]): Promise<void> {
-        try {
-            this.checkConnection();
-            this.log(`Deleting ${messageIds.length} messages from topic: ${topicName}`);
-
-            // Kafka doesn't support deleting individual messages
-            // We can only simulate this by removing them from our cache
-
-            const topicCache = this.messageCache.get(topicName);
-            if (topicCache) {
-                let deletedCount = 0;
-                for (const messageId of messageIds) {
-                    if (topicCache.has(messageId)) {
-                        topicCache.delete(messageId);
-                        deletedCount++;
-                    }
-                }
-                this.log(`Removed ${deletedCount} of ${messageIds.length} messages from cache`);
-            } else {
-                this.log(`No cache found for topic: ${topicName}`, true);
-            }
-
-            this.log(`Note: In Kafka, messages cannot be physically deleted from topics`);
-        } catch (error) {
-            this.log(`Error deleting messages: ${(error as Error).message}`, true);
-            throw error;
-        }
+        throw new Error('MQ Explorer cannot delete individual messages from Kafka');
     }
 
     /**

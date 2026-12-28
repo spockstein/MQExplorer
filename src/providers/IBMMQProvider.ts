@@ -38,6 +38,7 @@ mq = mockMQ;
 import { IMQProvider, QueueInfo, BrowseOptions, Message, MessageProperties, QueueProperties, TopicInfo, TopicProperties, ChannelInfo, ChannelProperties, ChannelStatus } from './IMQProvider';
 import { IBMMQConnectionProfile } from '../models/connectionProfile';
 import * as vscode from 'vscode';
+import { assertAllDeleted, DeleteFailure, NOT_FOUND } from '../core/deleteResult';
 import { ConnectionManager } from '../services/connectionManager';
 
 /**
@@ -517,35 +518,11 @@ export class IBMMQProvider implements IMQProvider {
 
             try {
                 let messagesCleared = 0;
-                let continueClearing = true;
-
-                while (continueClearing) {
-                    try {
-                        // Get message with immediate return (no wait)
-                        const mqMd = new mq.MQMD();
-                        const mqGmo = new mq.MQGMO();
-                        mqGmo.Options = mq.MQC.MQGMO_NO_SYNCPOINT | mq.MQC.MQGMO_NO_WAIT | mq.MQC.MQGMO_ACCEPT_TRUNCATED_MSG;
-                        mqGmo.WaitInterval = 0;
-
-                        await new Promise<void>((resolve, reject) => {
-                            // @ts-ignore - IBM MQ types are incorrect
-                            mq.Get(hObj, mqMd, mqGmo, Buffer.alloc(1), function(err: any, _hObj: any, _gmo: any, _md: any, _buffer: any, _hConn: any) {
-                                if (err) {
-                                    if (err.mqrc === mq.MQC.MQRC_NO_MSG_AVAILABLE) {
-                                        // No more messages
-                                        continueClearing = false;
-                                        resolve();
-                                    } else {
-                                        reject(new Error(`Error getting message during clear: ${err.message}`));
-                                    }
-                                } else {
-                                    messagesCleared++;
-                                    resolve();
-                                }
-                            });
-                        });
-                    } catch (error) {
-                        continueClearing = false;
+                while (this.removeMessage(hObj, new mq.MQMD(), mq.MQC.MQMO_NONE)) {
+                    messagesCleared++;
+                    if (messagesCleared % 100 === 0) {
+                        // Each get blocks, so let the rest of the extension run
+                        await new Promise(resolve => setImmediate(resolve));
                     }
                 }
 
@@ -577,258 +554,95 @@ export class IBMMQProvider implements IMQProvider {
      * Delete a specific message from a queue using destructive get (FIXED implementation)
      */
     async deleteMessage(queueName: string, messageId: string): Promise<void> {
-        if (!this.isConnected()) {
-            throw new Error('Not connected to Queue Manager');
-        }
-
-        this.log(`🗑️ Delete message ${messageId} from queue: ${queueName}`);
-
-        let openedQ: { hObj: any; name: string } | null = null;
-        try {
-            // Open queue for input (destructive read) - use shared access to avoid blocking
-            openedQ = await this.openQueue(queueName, mq.MQC.MQOO_INPUT_SHARED | mq.MQC.MQOO_FAIL_IF_QUIESCING);
-
-            // For IBM MQ, we'll use a position-based approach since message IDs are complex
-            // Parse the messageId to get the position (format: MSG_<position>_<timestamp>)
-            let targetPosition = -1;
-            const msgIdMatch = messageId.match(/^MSG_(\d+)_/);
-            if (msgIdMatch) {
-                targetPosition = parseInt(msgIdMatch[1], 10) - 1; // Convert to 0-based index
-            } else {
-                // If messageId doesn't match expected format, try to find by content
-                this.log(`⚠️ Message ID ${messageId} doesn't match expected format, searching by content`);
-            }
-
-            let messageFound = false;
-            let messagesProcessed = 0;
-            const maxMessages = 1000; // Safety limit
-
-            // If we have a target position, try to delete that specific message
-            if (targetPosition >= 0) {
-                this.log(`🎯 Attempting to delete message at position ${targetPosition + 1}`);
-
-                // Skip to the target position by browsing
-                for (let i = 0; i < targetPosition; i++) {
-                    try {
-                        const browseOption = i === 0 ? mq.MQC.MQGMO_BROWSE_FIRST : mq.MQC.MQGMO_BROWSE_NEXT;
-                        const content = await this.internalGetMessage(
-                            openedQ.hObj,
-                            browseOption | mq.MQC.MQGMO_FAIL_IF_QUIESCING,
-                            queueName,
-                            "Browse to position"
-                        );
-
-                        if (content === null) {
-                            throw new Error(`Message at position ${targetPosition + 1} not found - queue may have fewer messages`);
-                        }
-                    } catch (error) {
-                        if (error instanceof Error && 'mqrc' in error) {
-                            const mqErr = error as any;
-                            if (mqErr.mqrc === 2033) { // MQRC_NO_MSG_AVAILABLE
-                                throw new Error(`Message at position ${targetPosition + 1} not found - queue has only ${i} messages`);
-                            }
-                        }
-                        throw error;
-                    }
-                }
-
-                // Now delete the message at the target position
-                try {
-                    const deletedMessage = await this.internalGetMessage(
-                        openedQ.hObj,
-                        mq.MQC.MQGMO_NO_SYNCPOINT | mq.MQC.MQGMO_FAIL_IF_QUIESCING,
-                        queueName,
-                        "Delete target message"
-                    );
-
-                    if (deletedMessage !== null) {
-                        messageFound = true;
-                        this.log(`✅ Successfully deleted message at position ${targetPosition + 1} from queue: ${queueName}`);
-
-                        // Emit queue updated event for UI refresh
-                        if (this.connectionManager) {
-                            this.connectionManager.emit('queueUpdated', queueName);
-                        }
-                    }
-                } catch (error) {
-                    if (error instanceof Error && 'mqrc' in error) {
-                        const mqErr = error as any;
-                        if (mqErr.mqrc === 2033) { // MQRC_NO_MSG_AVAILABLE
-                            throw new Error(`Message at position ${targetPosition + 1} not found`);
-                        }
-                    }
-                    throw error;
-                }
-            } else {
-                // Fallback: search by content or delete first message if messageId is simple
-                this.log(`🔍 Searching for message by content or using fallback deletion`);
-
-                try {
-                    const deletedMessage = await this.internalGetMessage(
-                        openedQ.hObj,
-                        mq.MQC.MQGMO_NO_SYNCPOINT | mq.MQC.MQGMO_FAIL_IF_QUIESCING,
-                        queueName,
-                        "Delete first message"
-                    );
-
-                    if (deletedMessage !== null) {
-                        messageFound = true;
-                        this.log(`✅ Successfully deleted message from queue: ${queueName}`);
-
-                        // Emit queue updated event for UI refresh
-                        if (this.connectionManager) {
-                            this.connectionManager.emit('queueUpdated', queueName);
-                        }
-                    }
-                } catch (error) {
-                    if (error instanceof Error && 'mqrc' in error) {
-                        const mqErr = error as any;
-                        if (mqErr.mqrc === 2033) { // MQRC_NO_MSG_AVAILABLE
-                            throw new Error(`No messages available in queue ${queueName}`);
-                        }
-                    }
-                    throw error;
-                }
-            }
-
-            if (!messageFound) {
-                throw new Error(`Failed to delete message ${messageId} from queue ${queueName}`);
-            }
-
-        } catch (error) {
-            this.log(`❌ Error deleting message: ${(error as Error).message}`, true);
-            throw error;
-        } finally {
-            if (openedQ && openedQ.hObj) {
-                try {
-                    await this.closeObject(openedQ.hObj, queueName);
-                } catch (closeErr) {
-                    this.log(`⚠️ Error closing queue ${queueName} after delete: ${(closeErr as Error).message}`);
-                }
-            }
-        }
+        await this.deleteMessages(queueName, [messageId]);
     }
 
     /**
-     * Delete multiple messages from a queue using destructive get (from reference implementation)
+     * Delete messages by message ID and correlation ID. A message that is gone is
+     * reported; no other message is touched.
      */
     async deleteMessages(queueName: string, messageIds: string[]): Promise<void> {
         if (!this.isConnected()) {
             throw new Error('Not connected to Queue Manager');
         }
 
-        this.log(`🗑️ Delete ${messageIds.length} messages from queue: ${queueName}`);
+        this.log(`Deleting ${messageIds.length} messages from queue: ${queueName}`);
 
-        if (messageIds.length === 0) {
-            return;
-        }
-
-        // For multiple message deletion, we'll use the clearQueue approach but with selective deletion
-        let openedQ: { hObj: mq.MQObject; name: string } | null = null;
-        let deletedCount = 0;
+        const failures: DeleteFailure[] = [];
+        let deleted = 0;
+        const openedQ = await this.openQueue(queueName, mq.MQC.MQOO_INPUT_SHARED | mq.MQC.MQOO_FAIL_IF_QUIESCING);
 
         try {
-            // If user wants to delete all messages, use the efficient clearQueue approach
-            if (messageIds.includes('*') || messageIds.includes('ALL')) {
-                // Open queue for exclusive input to clear all messages
-                openedQ = await this.openQueue(queueName, mq.MQC.MQOO_INPUT_EXCLUSIVE | mq.MQC.MQOO_FAIL_IF_QUIESCING);
-                await this.clearQueueInternal(openedQ.hObj, queueName);
-                this.log(`✅ Successfully cleared all messages from queue: ${queueName}`);
-                return;
-            }
-
-            // Open queue for input (destructive read)
-            openedQ = await this.openQueue(queueName, mq.MQC.MQOO_INPUT_SHARED | mq.MQC.MQOO_FAIL_IF_QUIESCING);
-
-            this.log(`📋 Deleting ${messageIds.length} messages using simplified approach`);
-
-            // For multiple message deletion, we'll use a simplified approach:
-            // Delete messages one by one from the front of the queue
-            for (let i = 0; i < messageIds.length; i++) {
+            for (const messageId of new Set(messageIds)) {
                 try {
-                    const deletedMessage = await this.internalGetMessage(
-                        openedQ.hObj,
-                        mq.MQC.MQGMO_NO_SYNCPOINT | mq.MQC.MQGMO_FAIL_IF_QUIESCING,
-                        queueName,
-                        `Multi-delete ${i + 1}/${messageIds.length}`
-                    );
-
-                    if (deletedMessage !== null) {
-                        deletedCount++;
-                        this.log(`✅ Deleted message ${deletedCount}/${messageIds.length}`);
+                    if (this.deleteByKey(openedQ.hObj, messageId)) {
+                        deleted++;
                     } else {
-                        this.log(`⚠️ No message found for deletion ${i + 1}/${messageIds.length}`);
-                        break; // No more messages
+                        failures.push({ messageId, reason: NOT_FOUND });
                     }
                 } catch (error) {
-                    if (error instanceof Error && 'mqrc' in error) {
-                        const mqErr = error as any;
-                        if (mqErr.mqrc === 2033) { // MQRC_NO_MSG_AVAILABLE
-                            this.log(`⚠️ No more messages available after deleting ${deletedCount} messages`);
-                            break;
-                        }
-                    }
-                    this.log(`❌ Error deleting message ${i + 1}: ${(error as Error).message}`);
-                    // Continue with next message instead of failing completely
+                    failures.push({ messageId, reason: (error as Error).message });
                 }
             }
-
-            this.log(`✅ Successfully deleted ${deletedCount} of ${messageIds.length} messages from queue: ${queueName}`);
-
-            if (deletedCount < messageIds.length) {
-                this.log(`⚠️ Note: Only ${deletedCount} of ${messageIds.length} messages were deleted. Some messages may have been consumed by other applications or may not exist.`);
-            }
-
-            // Emit queue updated event for UI refresh if any messages were deleted
-            if (deletedCount > 0 && this.connectionManager) {
-                this.connectionManager.emit('queueUpdated', queueName);
-            }
-
-        } catch (error) {
-            this.log(`❌ Error deleting messages: ${(error as Error).message}`, true);
-            throw error;
         } finally {
-            if (openedQ && openedQ.hObj) {
-                try {
-                    await this.closeObject(openedQ.hObj, queueName);
-                } catch (closeErr) {
-                    this.log(`⚠️ Error closing queue ${queueName} after multi-delete: ${(closeErr as Error).message}`);
-                }
+            try {
+                await this.closeObject(openedQ.hObj, queueName);
+            } catch (closeErr) {
+                this.log(`Error closing queue ${queueName} after delete: ${(closeErr as Error).message}`);
             }
         }
+
+        this.log(`Deleted ${deleted} of ${messageIds.length} messages from queue: ${queueName}`);
+
+        // Emit queue updated event for UI refresh if any messages were deleted
+        if (deleted > 0 && this.connectionManager) {
+            this.connectionManager.emit('queueUpdated', queueName);
+        }
+
+        assertAllDeleted(deleted, failures);
     }
 
     /**
-     * Internal method to clear queue using destructive get (from reference implementation)
+     * Remove the one message that matches a key from browseMessages
+     * @returns false if no message matches
      */
-    private async clearQueueInternal(hObj: mq.MQObject, queueName: string): Promise<number> {
-        let messagesCleared = 0;
-        const mqmd = new mq.MQMD();
-        const gmo = new mq.MQGMO();
-        gmo.Options = mq.MQC.MQGMO_NO_WAIT | mq.MQC.MQGMO_NO_SYNCPOINT | mq.MQC.MQGMO_FAIL_IF_QUIESCING;
-        const buffer = Buffer.alloc(1024); // Small buffer is fine, we don't care about content
-
-        while (true) {
-            try {
-                // @ts-ignore - IBM MQ types are incorrect
-                const length = mq.GetSync(hObj, mqmd, gmo, buffer) as number;
-                if (length !== undefined && length >= 0) {
-                    messagesCleared++;
-                }
-            } catch (err) {
-                if (err instanceof Error && 'mqrc' in err) {
-                    const mqErr = err as any;
-                    if (mqErr.mqrc === 2033) { // MQRC_NO_MSG_AVAILABLE
-                        break; // No more messages, exit loop
-                    }
-                    throw err; // Re-throw any other MQ errors
-                }
-                throw err; // Re-throw non-MQ errors
-            }
+    private deleteByKey(hObj: mq.MQObject, key: string): boolean {
+        const match = /^([0-9A-F]{48}):([0-9A-F]{48})$/.exec(key);
+        if (!match) {
+            throw new Error('message has no usable message ID');
         }
 
-        this.log(`🧹 Cleared ${messagesCleared} messages from queue: ${queueName}`);
-        return messagesCleared;
+        const mqmd = new mq.MQMD();
+        mqmd.MsgId = Buffer.from(match[1], 'hex');
+        mqmd.CorrelId = Buffer.from(match[2], 'hex');
+
+        return this.removeMessage(hObj, mqmd, mq.MQC.MQMO_MATCH_MSG_ID | mq.MQC.MQMO_MATCH_CORREL_ID);
+    }
+
+    /**
+     * Remove the next message that matches. Returns false when there is none.
+     */
+    private removeMessage(hObj: mq.MQObject, mqmd: mq.MQMD, matchOptions: number): boolean {
+        const gmo = new mq.MQGMO();
+        gmo.Options = mq.MQC.MQGMO_NO_SYNCPOINT | mq.MQC.MQGMO_NO_WAIT |
+            mq.MQC.MQGMO_FAIL_IF_QUIESCING | mq.MQC.MQGMO_ACCEPT_TRUNCATED_MSG;
+        gmo.MatchOptions = matchOptions;
+
+        try {
+            // The body is not needed, so a tiny buffer is enough
+            // @ts-ignore - IBM MQ types are incorrect
+            mq.GetSync(hObj, mqmd, gmo, Buffer.alloc(1));
+            return true;
+        } catch (error) {
+            const mqrc = (error as any).mqrc;
+            if (mqrc === 2079) { // MQRC_TRUNCATED_MSG_ACCEPTED: removed, body cut short
+                return true;
+            }
+            if (mqrc === 2033) { // MQRC_NO_MSG_AVAILABLE
+                return false;
+            }
+            throw error;
+        }
     }
 
     /**
@@ -893,7 +707,10 @@ export class IBMMQProvider implements IMQProvider {
                         this.log(`❌ Connection handle is stale (MQRC_HCONN_ERROR 2018) - invalidating connection`, true);
                         this.connectionHandle = null;
                     }
-                    reject(new Error(`Open queue '${queueName}' failed: MQCC=${err.mqcc}, MQRC=${err.mqrc}, Message=${err.message}`));
+                    reject(Object.assign(
+                        new Error(`Open queue '${queueName}' failed: MQCC=${err.mqcc}, MQRC=${err.mqrc}, Message=${err.message}`),
+                        { mqcc: err.mqcc, mqrc: err.mqrc }
+                    ));
                 } else {
                     this.log(`✅ Opened queue: ${queueName}`);
                     resolve({ hObj, name: queueName });
@@ -1151,7 +968,8 @@ export class IBMMQProvider implements IMQProvider {
 
                     // Create message object from browsed content with real MQMD data
                     const message: Message = {
-                        id: `MSG_${i + 1}_${Date.now()}`, // Generate unique ID for UI purposes
+                        id: mqmd.MsgId.toString('hex').toUpperCase(),
+                        key: `${mqmd.MsgId.toString('hex')}:${mqmd.CorrelId.toString('hex')}`.toUpperCase(),
                         correlationId: correlationId,
                         timestamp: realTimestamp, // Use real IBM MQ timestamp
                         payload: messageContent,
@@ -1197,55 +1015,6 @@ export class IBMMQProvider implements IMQProvider {
                 } catch (closeErr) {
                     this.log(`⚠️ Error closing queue ${queueName} after browse: ${(closeErr as Error).message}`);
                 }
-            }
-        }
-    }
-
-    /**
-     * Internal get message function from reference implementation
-     * Returns both message content and MQMD data for timestamp extraction
-     */
-    private async internalGetMessage(
-        hObj: mq.MQObject,
-        gmoOptions: number,
-        queueNameHint: string = "queue",
-        operationHint: string = "Get"
-    ): Promise<string | null> {
-        const mqmd = new mq.MQMD();
-        const gmo = new mq.MQGMO();
-        gmo.Options = gmoOptions;
-        gmo.WaitInterval = 0; // Default to NO_WAIT
-
-        // Max message length to retrieve - adjust as needed
-        const MAX_MSG_LEN = 4 * 1024 * 1024; // 4MB
-        const buffer = Buffer.alloc(MAX_MSG_LEN);
-
-        try {
-            // @ts-ignore - IBM MQ types are incorrect
-            const length = mq.GetSync(hObj, mqmd, gmo, buffer) as number;
-            if (length !== undefined && length > 0) {
-                const message = buffer.toString('utf8', 0, length);
-                this.log(`${operationHint} message from ${queueNameHint} (${length} bytes): ${message.substring(0, 50)}...`);
-                return message;
-            } else {
-                this.log(`No messages available on ${queueNameHint} for ${operationHint}.`);
-                return null;
-            }
-        } catch (err) {
-            if (err instanceof Error && 'mqrc' in err) {
-                const mqErr = err as any;
-                if (mqErr.mqrc === 2033) { // MQRC_NO_MSG_AVAILABLE
-                    this.log(`No messages available on ${queueNameHint} for ${operationHint}.`);
-                    return null;
-                } else if (mqErr.mqrc === 2079) { // MQRC_TRUNCATED_MSG_ACCEPTED
-                    const message = buffer.toString('utf8');
-                    this.log(`${operationHint} message from ${queueNameHint} (TRUNCATED): ${message.substring(0, 50)}...`);
-                    return message;
-                } else {
-                    throw new Error(`${operationHint} message from ${queueNameHint} failed: MQCC=${mqErr.mqcc}, MQRC=${mqErr.mqrc}, Message=${mqErr.message}`);
-                }
-            } else {
-                throw err;
             }
         }
     }

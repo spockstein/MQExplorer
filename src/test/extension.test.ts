@@ -8,8 +8,12 @@ suite('MQExplorer Extension Tests', () => {
 	vscode.window.showInformationMessage('Starting MQExplorer tests');
 
 	// Basic tests
-	test('Extension should be present', () => {
-		assert.ok(vscode.extensions.getExtension('mqexplorer'));
+	test('Extension should be present', async function () {
+		this.timeout(60000); // the first load of the broker clients is slow
+		const extension = vscode.extensions.getExtension('praxai.mqexplorer');
+		assert.ok(extension);
+		await extension.activate();
+		assert.ok((await vscode.commands.getCommands(true)).includes('mqexplorer.clearQueue'));
 	});
 
 	test('Connection Profile Model', () => {

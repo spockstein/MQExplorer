@@ -27,6 +27,7 @@ import {
     ChannelStatus
 } from './IMQProvider';
 import { AWSSQSConnectionProfile } from '../models/connectionProfile';
+import { assertAllDeleted, DeleteFailure } from '../core/deleteResult';
 
 /**
  * AWS SQS Provider implementation
@@ -477,72 +478,53 @@ export class AWSSQSProvider implements IMQProvider {
             this.checkConnection();
             this.log(`Deleting ${messageIds.length} messages from queue: ${queueName}`);
 
-            // Check if the messages are in our cache
             const queueCache = this.messageCache.get(queueName);
-            if (!queueCache) {
-                throw new Error(`Queue ${queueName} not found in cache`);
-            }
-
-            // Get queue URL
             const queueUrl = await this.getQueueUrl(queueName);
+            const failures: DeleteFailure[] = [];
+            const found: Array<{ messageId: string; receiptHandle: string }> = [];
+            let deleted = 0;
 
-            // Prepare batch delete entries
-            const entries: DeleteMessageBatchRequestEntry[] = [];
-
-            for (const messageId of messageIds) {
-                if (!queueCache.has(messageId)) {
-                    this.log(`Message ${messageId} not found in cache for queue ${queueName}`, true);
-                    continue;
+            for (const messageId of new Set(messageIds)) {
+                const receiptHandle = queueCache?.get(messageId)?.properties.receiptHandle;
+                if (receiptHandle) {
+                    found.push({ messageId, receiptHandle });
+                } else {
+                    failures.push({ messageId, reason: 'message has not been browsed' });
                 }
-
-                const message = queueCache.get(messageId)!;
-
-                // Get receipt handle from the message
-                const receiptHandle = message.properties.receiptHandle;
-                if (!receiptHandle) {
-                    this.log(`Receipt handle not found for message ${messageId}`, true);
-                    continue;
-                }
-
-                entries.push({
-                    Id: messageId,
-                    ReceiptHandle: receiptHandle
-                });
-            }
-
-            if (entries.length === 0) {
-                this.log('No valid messages to delete', true);
-                return;
             }
 
             // SQS allows max 10 messages per batch delete
-            for (let i = 0; i < entries.length; i += 10) {
-                const batch = entries.slice(i, i + 10);
+            for (let i = 0; i < found.length; i += 10) {
+                const batch = found.slice(i, i + 10);
+                const entries: DeleteMessageBatchRequestEntry[] = batch.map((entry, index) => ({
+                    Id: String(index),
+                    ReceiptHandle: entry.receiptHandle
+                }));
 
-                // Delete the messages
-                const command = new DeleteMessageBatchCommand({
-                    QueueUrl: queueUrl,
-                    Entries: batch
-                });
+                try {
+                    const response = await this.sqsClient!.send(new DeleteMessageBatchCommand({
+                        QueueUrl: queueUrl,
+                        Entries: entries
+                    }));
 
-                const response = await this.sqsClient!.send(command);
-
-                // Remove the successfully deleted messages from our cache
-                if (response.Successful) {
-                    for (const successful of response.Successful) {
-                        queueCache.delete(successful.Id!);
+                    for (const successful of response.Successful || []) {
+                        queueCache!.delete(batch[Number(successful.Id)].messageId);
+                        deleted++;
                     }
-                }
-
-                // Log failed deletions
-                if (response.Failed && response.Failed.length > 0) {
-                    for (const failed of response.Failed) {
-                        this.log(`Failed to delete message ${failed.Id}: ${failed.Message}`, true);
+                    for (const failed of response.Failed || []) {
+                        failures.push({
+                            messageId: batch[Number(failed.Id)].messageId,
+                            reason: failed.Message || failed.Code || 'SQS rejected the delete'
+                        });
                     }
+                } catch (error) {
+                    // Keep going, so the result covers every message
+                    batch.forEach(entry => failures.push({ messageId: entry.messageId, reason: (error as Error).message }));
                 }
             }
 
-            this.log(`Successfully deleted messages from queue: ${queueName}`);
+            this.log(`Deleted ${deleted} of ${messageIds.length} messages from queue: ${queueName}`);
+            assertAllDeleted(deleted, failures);
         } catch (error) {
             this.log(`Error deleting messages: ${(error as Error).message}`, true);
             throw error;

@@ -224,6 +224,10 @@ To put a message to a queue/topic:
 
 ### Deleting Messages
 
+Kafka and ActiveMQ do not support deleting individual messages, so Delete is not shown for them.
+
+On RabbitMQ and Azure Service Bus, the broker counts one more delivery for the messages in front of the one you delete. If that would move a Service Bus message to the dead-letter queue, the delete is refused.
+
 To delete messages:
 
 1. In the message browser, select one or more messages

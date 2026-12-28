@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { ConnectionManager } from '../services/connectionManager';
 import { Message, SubscriptionInfo } from '../providers/IMQProvider';
+import { PartialDeleteError } from '../core/deleteResult';
 
 /**
  * Manages the webview for browsing messages
@@ -511,6 +512,11 @@ export class MessageBrowserWebview {
      * Get the HTML content for the webview
      */
     private getWebviewContent(): string {
+        // Subscriptions have no delete yet, and some brokers cannot delete one message
+        const canDelete = !this.isSubscription &&
+            this.connectionManager.getProvider(this.profileId)?.supportsMessageDelete !== false;
+        const deleteHidden = canDelete ? '' : 'style="display: none"';
+
         // Create message rows HTML
         let messageRowsHtml = '';
         if (this.messages.length === 0) {
@@ -795,7 +801,7 @@ export class MessageBrowserWebview {
                     <div class="queue-info">Queue Depth: <span class="depth-count">${this.queueDepth}</span></div>
                 </div>
                 <div>
-                    <button id="deleteSelectedBtn" disabled>Delete Selected</button>
+                    <button id="deleteSelectedBtn" disabled ${deleteHidden}>Delete Selected</button>
                     <button id="refreshBtn">Refresh</button>
                     <button id="toggleFiltersBtn">Filters</button>
                 </div>
@@ -849,7 +855,7 @@ export class MessageBrowserWebview {
                         <button id="copyCorrelIdBtn">Copy Correl ID</button>
                         <button id="savePayloadBtn">Save Payload</button>
                         <button id="saveFullMessageBtn">Save Full Message</button>
-                        <button id="deleteMessageBtn" class="delete-btn">Delete Message</button>
+                        <button id="deleteMessageBtn" class="delete-btn" ${deleteHidden}>Delete Message</button>
                     </div>
                 </div>
 
@@ -1804,7 +1810,7 @@ export class MessageBrowserWebview {
             }
 
             // Delete the message
-            await provider.deleteMessage(this.queueName, message.id);
+            await provider.deleteMessage(this.queueName, message.key ?? message.id);
 
             vscode.window.showInformationMessage(`Message deleted from queue: ${this.queueName}`);
 
@@ -1833,9 +1839,16 @@ export class MessageBrowserWebview {
             return;
         }
 
+        // Read the selection before asking: the list can refresh while the dialog is
+        // open, and the same positions could then be other messages
+        const messageIds = messageIndices
+            .map(index => this.messages[index])
+            .filter(message => message !== undefined)
+            .map(message => message.key ?? message.id);
+
         // Confirm deletion
         const result = await vscode.window.showWarningMessage(
-            `Are you sure you want to delete ${messageIndices.length} messages from queue "${this.queueName}"?`,
+            `Are you sure you want to delete ${messageIds.length} messages from queue "${this.queueName}"?`,
             { modal: true },
             'Delete',
             'Cancel'
@@ -1852,13 +1865,16 @@ export class MessageBrowserWebview {
                 throw new Error('Provider not found');
             }
 
-            // Get message IDs
-            const messageIds = messageIndices.map(index => this.messages[index].id);
-
-            // Delete the messages
-            await provider.deleteMessages(this.queueName, messageIds);
-
-            vscode.window.showInformationMessage(`${messageIds.length} messages deleted from queue: ${this.queueName}`);
+            // Delete the messages. After a partial delete the list still needs a refresh
+            try {
+                await provider.deleteMessages(this.queueName, messageIds);
+                vscode.window.showInformationMessage(`${messageIds.length} messages deleted from queue: ${this.queueName}`);
+            } catch (error) {
+                if (!(error instanceof PartialDeleteError)) {
+                    throw error;
+                }
+                vscode.window.showWarningMessage(`${error.message} (queue: ${this.queueName})`);
+            }
 
             // Emit queue updated event to trigger UI refresh
             this.connectionManager.emit('queueUpdated', this.queueName);

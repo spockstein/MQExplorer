@@ -4,6 +4,12 @@
  */
 export interface IMQProvider {
     /**
+     * False if the broker cannot remove individual messages. The UI then hides
+     * Delete. Left out means it is supported.
+     */
+    readonly supportsMessageDelete?: boolean;
+
+    /**
      * Connect to the message queue system
      * @param connectionParams Connection parameters specific to the provider
      * @param context Optional VS Code extension context
@@ -72,7 +78,7 @@ export interface IMQProvider {
     /**
      * Delete a specific message from a queue
      * @param queueName Name of the queue
-     * @param messageId ID of the message to delete
+     * @param messageId key of the message to delete, or its id if it has no key
      * @returns Promise that resolves when message is deleted
      */
     deleteMessage(queueName: string, messageId: string): Promise<void>;
@@ -80,8 +86,9 @@ export interface IMQProvider {
     /**
      * Delete multiple messages from a queue
      * @param queueName Name of the queue
-     * @param messageIds Array of message IDs to delete
-     * @returns Promise that resolves when all messages are deleted
+     * @param messageIds keys of the messages to delete, or ids where there is no key
+     * @returns Promise that resolves only if every message was deleted; otherwise it
+     *          rejects with a PartialDeleteError
      */
     deleteMessages(queueName: string, messageIds: string[]): Promise<void>;
 
@@ -245,7 +252,10 @@ export interface BrowseOptions {
  * Represents a message in a queue
  */
 export interface Message {
+    /** Shown to the user. Not always unique. */
     id: string;
+    /** Identifies exactly this message for delete. Use id if it is not set. */
+    key?: string;
     correlationId?: string;
     timestamp?: Date;
     payload: string | Buffer;

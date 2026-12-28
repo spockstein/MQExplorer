@@ -30,6 +30,7 @@ MARKETPLACE_README.md
 **/*.test.ts
 **/*.test.js
 src/test/**
+test-env/**
 
 # Dev dependencies in node_modules (keep production deps)
 node_modules/.bin/**
@@ -54,3 +55,6 @@ node_modules/prettier/**
 **/.DS_Store
 **/Thumbs.db
 **/package-lock.json
+
+# Local tool settings
+.claude/**

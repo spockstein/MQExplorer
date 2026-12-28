@@ -599,73 +599,15 @@ export class ActiveMQProvider implements IMQProvider {
         }
     }
 
-    /**
-     * Delete a specific message from a queue
-     * @param queueName Name of the queue
-     * @param messageId ID of the message to delete
-     */
+    /** ActiveMQ has no way to remove a single message. */
+    public readonly supportsMessageDelete = false;
+
     public async deleteMessage(queueName: string, messageId: string): Promise<void> {
-        try {
-            this.checkConnection();
-            this.log(`Deleting message ${messageId} from queue: ${queueName}`);
-
-            // ActiveMQ doesn't support deleting individual messages directly
-            // We need to browse the queue, consume all messages except the one we want to delete,
-            // and then put them back
-
-            // First, check if the message is in our cache
-            const queueCache = this.messageCache.get(queueName);
-            if (!queueCache || !queueCache.has(messageId)) {
-                throw new Error(`Message ${messageId} not found in cache for queue ${queueName}`);
-            }
-
-            // Remove the message from our cache
-            queueCache.delete(messageId);
-            this.log(`Removed message ${messageId} from cache`);
-
-            this.log(`Note: In ActiveMQ, messages cannot be physically deleted from queues individually`);
-            this.log(`The message has been removed from the cache and will not appear in future browse operations`);
-        } catch (error) {
-            this.log(`Error deleting message: ${(error as Error).message}`, true);
-            throw error;
-        }
+        throw new Error('MQ Explorer cannot delete individual messages from ActiveMQ');
     }
 
-    /**
-     * Delete multiple messages from a queue
-     * @param queueName Name of the queue
-     * @param messageIds Array of message IDs to delete
-     */
     public async deleteMessages(queueName: string, messageIds: string[]): Promise<void> {
-        try {
-            this.checkConnection();
-            this.log(`Deleting ${messageIds.length} messages from queue: ${queueName}`);
-
-            // ActiveMQ doesn't support deleting individual messages directly
-            // We'll just remove them from our cache
-
-            // Check if the queue is in our cache
-            const queueCache = this.messageCache.get(queueName);
-            if (!queueCache) {
-                throw new Error(`Queue ${queueName} not found in cache`);
-            }
-
-            // Remove the messages from our cache
-            let deletedCount = 0;
-            for (const messageId of messageIds) {
-                if (queueCache.has(messageId)) {
-                    queueCache.delete(messageId);
-                    deletedCount++;
-                }
-            }
-
-            this.log(`Removed ${deletedCount} of ${messageIds.length} messages from cache`);
-            this.log(`Note: In ActiveMQ, messages cannot be physically deleted from queues individually`);
-            this.log(`The messages have been removed from the cache and will not appear in future browse operations`);
-        } catch (error) {
-            this.log(`Error deleting messages: ${(error as Error).message}`, true);
-            throw error;
-        }
+        throw new Error('MQ Explorer cannot delete individual messages from ActiveMQ');
     }
 
     /**

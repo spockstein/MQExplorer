@@ -2,6 +2,27 @@
 
 All notable changes to the "mqexplorer" extension will be documented in this file.
 
+## [0.5.19] - 2026-12-27
+
+### 🐛 Critical Bug Fixes
+
+#### Deleting messages could remove or lose the wrong ones
+- **IBM MQ**: Deleting selected messages removed messages from the front of the queue instead of the selected ones. Messages are now matched by message ID and correlation ID
+- **IBM MQ**: Clear Queue reported success without clearing the queue. It now removes every message and reports errors
+- **RabbitMQ**: Deleting a message moved the whole queue through a temporary queue, and a lost connection could lose those messages. Other messages now stay on the queue throughout
+- **RabbitMQ**: Messages without a `message_id` can now be deleted
+- **Azure Service Bus**: Deleting a message could move other messages to the dead-letter queue. The delete is now refused when it would do that
+- **All providers**: If only some of the selected messages could be deleted, the real count and the reasons are shown
+- **Kafka and ActiveMQ**: Delete is hidden, because it reported success without removing anything from the broker
+
+#### Security
+- Passwords and keys are no longer written to workspace storage when a profile is saved or imported. Any left there by earlier versions are moved to VS Code's secret storage
+
+#### Other fixes
+- **RabbitMQ**: Sending to a queue that does not exist now fails instead of creating it, and quorum queues can be sent to
+- **RabbitMQ**: Large message bodies are no longer cut short when browsing, and message times are correct
+- **IBM MQ**: Updated the `ibmmq` client to 2.1.8, because IBM withdrew the client download that the earlier version used
+
 ## [0.5.18] - 2026-03-02
 
 ### 🐛 Bug Fix

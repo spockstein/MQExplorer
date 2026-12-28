@@ -15,6 +15,11 @@ import {
     ChannelStatus
 } from './IMQProvider';
 import { RabbitMQConnectionProfile } from '../models/connectionProfile';
+import { assertAllDeleted, NOT_FOUND } from '../core/deleteResult';
+import { RabbitDeleteSelection, RabbitKeyAssigner } from '../core/rabbitMessageKey';
+
+/** A delete holds the messages it reads, so limit how many it can hold. */
+const MAX_MESSAGES_HELD = 10000;
 
 /**
  * RabbitMQ Provider implementation
@@ -24,7 +29,6 @@ export class RabbitMQProvider implements IMQProvider {
     private channel: any | null = null;
     private connectionParams: RabbitMQConnectionProfile['connectionParams'] | null = null;
     private outputChannel: vscode.OutputChannel;
-    private messageCache: Map<string, Map<string, Message>> = new Map();
     private context: vscode.ExtensionContext | undefined;
 
     constructor() {
@@ -214,9 +218,9 @@ export class RabbitMQProvider implements IMQProvider {
     }
 
     /**
-     * Browse messages in a queue (non-destructive peek)
-     * Uses RabbitMQ Management API's /api/queues/{vhost}/{queue}/get endpoint
-     * which allows peeking at messages without consuming them
+     * Browse messages in a queue. RabbitMQ has no true peek: messages are read
+     * without acknowledging them and go back to the queue when the channel closes,
+     * which marks them as redelivered.
      * @param queueName Name of the queue to browse
      * @param options Options for browsing (limit, filter, etc.)
      */
@@ -228,79 +232,22 @@ export class RabbitMQProvider implements IMQProvider {
             const limit = options?.limit || 10;
             const startPosition = options?.startPosition || 0;
 
-            // Use Management API to peek at messages without consuming them
-            // The 'ackmode' of 'ack_requeue_true' means messages are requeued after reading
-            const response = await fetch(
-                `http://${this.connectionParams?.host}:${this.getManagementPort()}/api/queues/${encodeURIComponent(this.connectionParams?.vhost || '%2F')}/${encodeURIComponent(queueName)}/get`,
-                {
-                    method: 'POST',
-                    headers: {
-                        'Authorization': 'Basic ' + Buffer.from(`${this.connectionParams?.username || 'guest'}:${this.connectionParams?.password || 'guest'}`).toString('base64'),
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify({
-                        count: limit + startPosition,
-                        ackmode: 'ack_requeue_true',  // Requeue messages after reading (non-destructive)
-                        encoding: 'auto',
-                        truncate: 50000  // Truncate large messages at 50KB for display
-                    })
-                }
-            );
+            const messages = await this.withChannel('channel', async channel => {
+                const page: Message[] = [];
+                const keys = new RabbitKeyAssigner();
 
-            if (!response.ok) {
-                throw new Error(`Failed to browse messages: ${response.statusText}`);
-            }
-
-            const rawMessages = await response.json() as any[];
-            const messages: Message[] = [];
-
-            // Skip messages before startPosition and convert to Message format
-            for (let i = startPosition; i < rawMessages.length && messages.length < limit; i++) {
-                const msg = rawMessages[i];
-
-                // Decode payload based on encoding
-                let payload: Buffer;
-                if (msg.payload_encoding === 'base64') {
-                    payload = Buffer.from(msg.payload, 'base64');
-                } else {
-                    payload = Buffer.from(msg.payload, 'utf8');
-                }
-
-                const message: Message = {
-                    id: msg.properties?.message_id || `msg-${i}-${Date.now()}`,
-                    correlationId: msg.properties?.correlation_id,
-                    timestamp: msg.properties?.timestamp ? new Date(msg.properties.timestamp * 1000) : new Date(),
-                    payload: payload,
-                    properties: {
-                        contentType: msg.properties?.content_type,
-                        contentEncoding: msg.properties?.content_encoding,
-                        headers: msg.properties?.headers,
-                        deliveryMode: msg.properties?.delivery_mode,
-                        priority: msg.properties?.priority,
-                        replyTo: msg.properties?.reply_to,
-                        expiration: msg.properties?.expiration,
-                        type: msg.properties?.type,
-                        userId: msg.properties?.user_id,
-                        appId: msg.properties?.app_id,
-                        // Additional RabbitMQ-specific properties
-                        exchange: msg.exchange,
-                        routingKey: msg.routing_key,
-                        redelivered: msg.redelivered,
-                        messageCount: msg.message_count
+                for (let i = 0; i < startPosition + limit; i++) {
+                    const msg = await channel.get(queueName, { noAck: false });
+                    if (msg === false) {
+                        break;
                     }
-                };
-
-                messages.push(message);
-            }
-
-            // Cache the messages for later operations
-            if (!this.messageCache.has(queueName)) {
-                this.messageCache.set(queueName, new Map());
-            }
-
-            const queueCache = this.messageCache.get(queueName)!;
-            messages.forEach(msg => {
-                queueCache.set(msg.id, msg);
+                    // Every message needs a key, so identical ones are numbered from the start
+                    const key = keys.next(msg);
+                    if (i >= startPosition) {
+                        page.push(this.toMessage(msg, key));
+                    }
+                }
+                return page;
             });
 
             this.log(`Retrieved ${messages.length} messages from queue: ${queueName}`);
@@ -309,6 +256,90 @@ export class RabbitMQProvider implements IMQProvider {
             this.log(`Error browsing messages: ${(error as Error).message}`, true);
             throw error;
         }
+    }
+
+    /**
+     * Convert an AMQP message to our Message format
+     */
+    private toMessage(msg: amqplib.GetMessage, key: string): Message {
+        const p = msg.properties;
+        return {
+            id: p.messageId || `no-id-${key.slice(0, 12)}`,
+            key,
+            correlationId: p.correlationId,
+            timestamp: this.toDate(p.timestamp),
+            payload: msg.content,
+            properties: {
+                contentType: p.contentType,
+                contentEncoding: p.contentEncoding,
+                headers: p.headers,
+                deliveryMode: p.deliveryMode,
+                priority: p.priority,
+                replyTo: p.replyTo,
+                expiration: p.expiration,
+                type: p.type,
+                userId: p.userId,
+                appId: p.appId,
+                // Additional RabbitMQ-specific properties
+                exchange: msg.fields.exchange,
+                routingKey: msg.fields.routingKey,
+                redelivered: msg.fields.redelivered,
+                messageCount: msg.fields.messageCount
+            }
+        };
+    }
+
+    /**
+     * AMQP timestamps are in seconds. Versions before 0.5.19 sent milliseconds,
+     * so treat values too large to be seconds as milliseconds.
+     */
+    private toDate(timestamp: number | undefined): Date | undefined {
+        if (!timestamp) {
+            return undefined;
+        }
+        return new Date(timestamp > 1e11 ? timestamp : timestamp * 1000);
+    }
+
+    /**
+     * Run work on its own channel. A broker error closes a channel, so sharing one
+     * would break later operations. Closing it returns unacknowledged messages.
+     */
+    private async withChannel<T>(kind: 'channel' | 'confirm', work: (channel: any) => Promise<T>): Promise<T> {
+        const channel = kind === 'confirm'
+            ? await this.connection!.createConfirmChannel()
+            : await this.connection!.createChannel();
+
+        let channelError: Error | undefined;
+        channel.on('error', (err: Error) => { channelError = err; });
+
+        let result: T;
+        try {
+            result = await work(channel);
+        } catch (error) {
+            await channel.close().catch(() => undefined); // already closed by the broker
+            throw channelError || error;
+        }
+        // The broker handles acks before it confirms the close, so a clean close
+        // means they were applied
+        await channel.close();
+        return result;
+    }
+
+    /**
+     * Publish and wait until the broker confirms it has the message
+     */
+    private async publishConfirmed(exchange: string, routingKey: string, content: Buffer, options: amqplib.Options.Publish): Promise<void> {
+        await this.withChannel('confirm', async channel => {
+            let returned: string | undefined;
+            channel.on('return', (msg: any) => { returned = msg.fields.replyText; });
+
+            channel.publish(exchange, routingKey, content, options);
+            await channel.waitForConfirms();
+
+            if (returned) {
+                throw new Error(`RabbitMQ could not deliver the message to "${routingKey}": ${returned}. Check that the queue exists.`);
+            }
+        });
     }
 
     /**
@@ -322,9 +353,6 @@ export class RabbitMQProvider implements IMQProvider {
             this.checkConnection();
             this.log(`Putting message to queue: ${queueName}`);
 
-            // Ensure the queue exists
-            await this.channel!.assertQueue(queueName, { durable: true });
-
             // Convert string payload to Buffer if needed
             const content = typeof payload === 'string' ? Buffer.from(payload) : payload;
 
@@ -332,7 +360,7 @@ export class RabbitMQProvider implements IMQProvider {
             const msgProperties: amqplib.Options.Publish = {
                 messageId: properties?.messageId || uuidv4(),
                 correlationId: properties?.correlationId,
-                timestamp: properties?.timestamp ? properties.timestamp.getTime() : Date.now(),
+                timestamp: Math.floor((properties?.timestamp ? new Date(properties.timestamp).getTime() : Date.now()) / 1000),
                 contentType: properties?.contentType || 'text/plain',
                 contentEncoding: properties?.contentEncoding,
                 headers: properties?.headers,
@@ -346,11 +374,8 @@ export class RabbitMQProvider implements IMQProvider {
             };
 
             // Publish the message
-            const publishOk = this.channel!.publish('', queueName, content, msgProperties);
-
-            if (!publishOk) {
-                throw new Error('Failed to publish message to queue');
-            }
+            // mandatory: the broker returns the message if the queue does not exist
+            await this.publishConfirmed('', queueName, content, { ...msgProperties, mandatory: true });
 
             this.log(`Successfully put message to queue: ${queueName}`);
         } catch (error) {
@@ -377,7 +402,7 @@ export class RabbitMQProvider implements IMQProvider {
             const msgProperties: amqplib.Options.Publish = {
                 messageId: properties?.messageId || uuidv4(),
                 correlationId: properties?.correlationId,
-                timestamp: properties?.timestamp ? properties.timestamp.getTime() : Date.now(),
+                timestamp: Math.floor((properties?.timestamp ? new Date(properties.timestamp).getTime() : Date.now()) / 1000),
                 contentType: properties?.contentType || 'text/plain',
                 contentEncoding: properties?.contentEncoding,
                 headers: properties?.headers,
@@ -392,11 +417,7 @@ export class RabbitMQProvider implements IMQProvider {
 
             // Publish the message to the exchange
             const routingKey = properties?.routingKey || '';
-            const publishOk = this.channel!.publish(topicString, routingKey, content, msgProperties);
-
-            if (!publishOk) {
-                throw new Error('Failed to publish message to topic');
-            }
+            await this.publishConfirmed(topicString, routingKey, content, msgProperties);
 
             this.log(`Successfully published message to topic: ${topicString}`);
         } catch (error) {
@@ -415,10 +436,7 @@ export class RabbitMQProvider implements IMQProvider {
             this.log(`Clearing queue: ${queueName}`);
 
             // Purge the queue
-            await this.channel!.purgeQueue(queueName);
-
-            // Clear the message cache for this queue
-            this.messageCache.delete(queueName);
+            await this.withChannel('channel', channel => channel.purgeQueue(queueName));
 
             this.log(`Successfully cleared queue: ${queueName}`);
         } catch (error) {
@@ -430,121 +448,48 @@ export class RabbitMQProvider implements IMQProvider {
     /**
      * Delete a specific message from a queue
      * @param queueName Name of the queue
-     * @param messageId ID of the message to delete
+     * @param messageId Key of the message to delete, or its message_id
      */
     public async deleteMessage(queueName: string, messageId: string): Promise<void> {
-        try {
-            this.checkConnection();
-            this.log(`Deleting message ${messageId} from queue: ${queueName}`);
-
-            // RabbitMQ doesn't support deleting individual messages directly
-            // We need to get all messages, skip the one we want to delete, and re-queue the rest
-
-            // Create a temporary queue
-            const tempQueueName = `temp-delete-${uuidv4()}`;
-            await this.channel!.assertQueue(tempQueueName, { exclusive: true, autoDelete: true });
-
-            // Get all messages from the original queue
-            let msg;
-            let count = 0;
-            let deletedCount = 0;
-
-            // Get messages with noAck: false to remove them from the queue
-            while ((msg = await this.channel!.get(queueName, { noAck: false })) !== false) {
-                count++;
-
-                // Check if this is the message to delete
-                if (msg.properties.messageId === messageId) {
-                    // Acknowledge the message to remove it
-                    this.channel!.ack(msg);
-                    deletedCount++;
-                } else {
-                    // Re-publish to the temporary queue
-                    this.channel!.publish('', tempQueueName, msg.content, msg.properties);
-                    this.channel!.ack(msg);
-                }
-            }
-
-            // Now move all messages back from temp queue to original queue
-            while ((msg = await this.channel!.get(tempQueueName, { noAck: false })) !== false) {
-                this.channel!.publish('', queueName, msg.content, msg.properties);
-                this.channel!.ack(msg);
-            }
-
-            // Delete the temporary queue
-            await this.channel!.deleteQueue(tempQueueName);
-
-            // Remove from cache if present
-            const queueCache = this.messageCache.get(queueName);
-            if (queueCache) {
-                queueCache.delete(messageId);
-            }
-
-            if (deletedCount === 0) {
-                this.log(`Warning: Message ${messageId} not found in queue: ${queueName}`);
-            } else {
-                this.log(`Successfully deleted message ${messageId} from queue: ${queueName}`);
-            }
-        } catch (error) {
-            this.log(`Error deleting message: ${(error as Error).message}`, true);
-            throw error;
-        }
+        await this.deleteMessages(queueName, [messageId]);
     }
 
     /**
-     * Delete multiple messages from a queue
+     * Delete messages from a queue. RabbitMQ cannot delete by ID, so this reads
+     * messages, acknowledges only the selected ones and returns the rest by closing
+     * the channel. Nothing is copied: if the connection drops, the broker puts every
+     * unacknowledged message back.
      * @param queueName Name of the queue
-     * @param messageIds Array of message IDs to delete
+     * @param messageIds Keys of the messages to delete, or their message_ids
      */
     public async deleteMessages(queueName: string, messageIds: string[]): Promise<void> {
         try {
             this.checkConnection();
             this.log(`Deleting ${messageIds.length} messages from queue: ${queueName}`);
 
-            // RabbitMQ doesn't support deleting individual messages directly
-            // We need to get all messages, skip the ones we want to delete, and re-queue the rest
+            const selection = new RabbitDeleteSelection(messageIds);
+            const { deleted, limitReached } = await this.withChannel('channel', async channel => {
+                let deletedCount = 0;
+                let held = 0;
 
-            // Create a temporary queue
-            const tempQueueName = `temp-delete-${uuidv4()}`;
-            await this.channel!.assertQueue(tempQueueName, { exclusive: true, autoDelete: true });
-
-            // Get all messages from the original queue
-            let msg;
-            let count = 0;
-            let deletedCount = 0;
-
-            // Get messages with noAck: false to remove them from the queue
-            while ((msg = await this.channel!.get(queueName, { noAck: false })) !== false) {
-                count++;
-
-                // Check if this is a message to delete
-                if (messageIds.includes(msg.properties.messageId)) {
-                    // Acknowledge the message to remove it
-                    this.channel!.ack(msg);
-                    deletedCount++;
-                } else {
-                    // Re-publish to the temporary queue
-                    this.channel!.publish('', tempQueueName, msg.content, msg.properties);
-                    this.channel!.ack(msg);
+                while (!selection.done && held < MAX_MESSAGES_HELD) {
+                    const msg = await channel.get(queueName, { noAck: false });
+                    if (msg === false) {
+                        break;
+                    }
+                    if (selection.take(msg)) {
+                        channel.ack(msg);
+                        deletedCount++;
+                    } else {
+                        held++;
+                    }
                 }
-            }
+                return { deleted: deletedCount, limitReached: held >= MAX_MESSAGES_HELD };
+            });
 
-            // Now move all messages back from temp queue to original queue
-            while ((msg = await this.channel!.get(tempQueueName, { noAck: false })) !== false) {
-                this.channel!.publish('', queueName, msg.content, msg.properties);
-                this.channel!.ack(msg);
-            }
-
-            // Delete the temporary queue
-            await this.channel!.deleteQueue(tempQueueName);
-
-            // Remove from cache if present
-            const queueCache = this.messageCache.get(queueName);
-            if (queueCache) {
-                messageIds.forEach(id => queueCache.delete(id));
-            }
-
-            this.log(`Successfully deleted ${deletedCount} of ${messageIds.length} messages from queue: ${queueName}`);
+            this.log(`Deleted ${deleted} of ${messageIds.length} messages from queue: ${queueName}`);
+            const reason = limitReached ? `not found in the first ${MAX_MESSAGES_HELD} messages` : NOT_FOUND;
+            assertAllDeleted(deleted, selection.remaining().map(id => ({ messageId: id, reason })));
         } catch (error) {
             this.log(`Error deleting messages: ${(error as Error).message}`, true);
             throw error;

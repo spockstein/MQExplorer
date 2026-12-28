@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { ServiceBusClient, ServiceBusAdministrationClient, ServiceBusReceiver, ServiceBusSender, ServiceBusMessage, RetryOptions } from '@azure/service-bus';
+import { ServiceBusClient, ServiceBusAdministrationClient, ServiceBusReceiver, ServiceBusSender, ServiceBusMessage, ServiceBusReceivedMessage, RetryOptions } from '@azure/service-bus';
 import { ClientSecretCredential } from '@azure/identity';
 import { v4 as uuidv4 } from 'uuid';
 import Long from 'long';
@@ -17,6 +17,10 @@ import {
     SubscriptionInfo
 } from './IMQProvider';
 import { AzureServiceBusConnectionProfile } from '../models/connectionProfile';
+import { assertAllDeleted, DeleteFailure, NOT_FOUND } from '../core/deleteResult';
+
+/** Most messages a delete will read to reach the selected ones. */
+const MAX_DELETE_SCAN = 1000;
 
 /**
  * Azure Service Bus Provider implementation
@@ -341,6 +345,7 @@ export class AzureServiceBusProvider implements IMQProvider {
                 // Create message
                 const message: Message = {
                     id: messageId,
+                    key: sbMessage.sequenceNumber ? `seq:${sbMessage.sequenceNumber.toString()}` : undefined,
                     correlationId: correlationId ? String(correlationId) : undefined,
                     timestamp,
                     payload,
@@ -706,6 +711,7 @@ export class AzureServiceBusProvider implements IMQProvider {
 
                 return {
                     id: messageId,
+                    key: sbMessage.sequenceNumber ? `seq:${sbMessage.sequenceNumber.toString()}` : undefined,
                     correlationId: correlationId ? String(correlationId) : undefined,
                     timestamp,
                     payload,
@@ -762,106 +768,178 @@ export class AzureServiceBusProvider implements IMQProvider {
     /**
      * Delete a specific message from a queue
      * @param queueName Name of the queue
-     * @param messageId ID of the message to delete
+     * @param messageId Key of the message to delete, or its ID if it was browsed
      */
     public async deleteMessage(queueName: string, messageId: string): Promise<void> {
-        try {
-            this.checkConnection();
-            this.log(`Deleting message ${messageId} from queue: ${queueName}`);
-
-            // Check if the message is in our cache
-            const queueCache = this.messageCache.get(queueName);
-            if (!queueCache || !queueCache.has(messageId)) {
-                throw new Error(`Message ${messageId} not found in cache for queue ${queueName}`);
-            }
-
-            const message = queueCache.get(messageId)!;
-
-            // Get the sequence number from our cached message - this is the reliable identifier in ASB
-            const sequenceNumber = message.properties.sequenceNumber;
-            if (!sequenceNumber) {
-                throw new Error(`Message ${messageId} does not have a sequence number - cannot delete`);
-            }
-
-            this.log(`Using sequence number ${sequenceNumber} to delete message`);
-
-            // Get a receiver for the queue
-            const receiver = this.serviceBusClient!.createReceiver(queueName, { receiveMode: 'peekLock' });
-
-            try {
-                // Receive a single message and check if it's the one we want
-                // We'll receive messages one at a time and abandon those that don't match
-                let found = false;
-                let attempts = 0;
-                const maxAttempts = 100; // Safety limit to prevent infinite loops
-
-                while (!found && attempts < maxAttempts) {
-                    attempts++;
-
-                    // Receive one message at a time
-                    const receivedMessages = await receiver.receiveMessages(1, { maxWaitTimeInMs: 2000 });
-
-                    if (receivedMessages.length === 0) {
-                        // No more messages in the queue
-                        this.log(`No more messages available, message ${messageId} not found after ${attempts} attempts`, true);
-                        break;
-                    }
-
-                    const receivedMessage = receivedMessages[0];
-
-                    // Check if this is the message we're looking for using sequence number
-                    if (receivedMessage.sequenceNumber?.toString() === sequenceNumber) {
-                        // This is the message we want to delete
-                        await receiver.completeMessage(receivedMessage);
-                        found = true;
-                        this.log(`Successfully deleted message ${messageId} (sequence: ${sequenceNumber}) from queue: ${queueName}`);
-                    } else {
-                        // Not the message we're looking for - abandon it so it goes back to the queue
-                        await receiver.abandonMessage(receivedMessage);
-                        this.log(`Abandoned message with sequence ${receivedMessage.sequenceNumber}, looking for ${sequenceNumber}`);
-                    }
-                }
-
-                if (!found) {
-                    throw new Error(`Message ${messageId} (sequence: ${sequenceNumber}) not found in queue after ${attempts} attempts`);
-                }
-            } finally {
-                // Always close the receiver
-                await receiver.close();
-            }
-
-            // Remove the message from our cache
-            queueCache.delete(messageId);
-        } catch (error) {
-            this.log(`Error deleting message: ${(error as Error).message}`, true);
-            throw error;
-        }
+        await this.deleteMessages(queueName, [messageId]);
     }
 
     /**
-     * Delete multiple messages from a queue
+     * Delete messages from a queue. Service Bus cannot delete by sequence number, so
+     * this locks messages from the front, completes the selected ones, and holds the
+     * others until the end. Holding them means each is received only once, so its
+     * delivery count goes up by one at most.
      * @param queueName Name of the queue
-     * @param messageIds Array of message IDs to delete
+     * @param messageIds Keys of the messages to delete, or their IDs if browsed
      */
     public async deleteMessages(queueName: string, messageIds: string[]): Promise<void> {
         try {
             this.checkConnection();
             this.log(`Deleting ${messageIds.length} messages from queue: ${queueName}`);
 
-            // Delete each message individually
-            for (const messageId of messageIds) {
-                try {
-                    await this.deleteMessage(queueName, messageId);
-                } catch (error) {
-                    this.log(`Error deleting message ${messageId}: ${(error as Error).message}`, true);
+            const failures: DeleteFailure[] = [];
+            const wanted = new Map<string, string>(); // sequence number -> ID given by the caller
+
+            for (const id of new Set(messageIds)) {
+                const sequenceNumber = id.startsWith('seq:')
+                    ? id.slice('seq:'.length)
+                    : this.messageCache.get(queueName)?.get(id)?.properties.sequenceNumber;
+                if (sequenceNumber) {
+                    wanted.set(sequenceNumber, id);
+                } else {
+                    failures.push({ messageId: id, reason: 'message has not been browsed' });
                 }
             }
 
-            this.log(`Completed deletion of messages from queue: ${queueName}`);
+            const receiver = this.serviceBusClient!.createReceiver(queueName, { receiveMode: 'peekLock' });
+            let deleted = 0;
+            try {
+                const messagesToRead = await this.checkDeleteIsSafe(receiver, queueName, wanted, failures);
+                deleted = await this.completeSelected(receiver, wanted, messagesToRead, failures);
+            } finally {
+                await receiver.close();
+            }
+
+            this.log(`Deleted ${deleted} of ${messageIds.length} messages from queue: ${queueName}`);
+            assertAllDeleted(deleted, failures);
         } catch (error) {
             this.log(`Error deleting messages: ${(error as Error).message}`, true);
             throw error;
         }
+    }
+
+    /**
+     * Peek first, which changes nothing, to see which messages a delete must read.
+     * Drops selected messages that cannot be deleted and refuses the delete if it
+     * would push another message over its delivery limit.
+     * @returns How many messages have to be received to reach the last selected one
+     */
+    private async checkDeleteIsSafe(receiver: ServiceBusReceiver, queueName: string, wanted: Map<string, string>, failures: DeleteFailure[]): Promise<number> {
+        const located = new Set<string>();
+        let atRisk = 0;
+        let pendingAtRisk = 0;
+        let active = 0;
+        let messagesToRead = 0;
+        let from = Long.fromNumber(0);
+
+        let maxDeliveryCount: number | undefined;
+        try {
+            maxDeliveryCount = (await this.adminClient!.getQueue(queueName)).maxDeliveryCount;
+        } catch (error) {
+            this.log(`Could not read the maximum delivery count: ${(error as Error).message}`);
+        }
+
+        while (located.size < wanted.size && active < MAX_DELETE_SCAN) {
+            const page = await receiver.peekMessages(100, { fromSequenceNumber: from });
+            if (page.length === 0) {
+                break;
+            }
+            for (const message of page) {
+                const sequenceNumber = message.sequenceNumber!.toString();
+                const isWanted = wanted.has(sequenceNumber);
+                if (isWanted) {
+                    located.add(sequenceNumber);
+                }
+                if (message.state && message.state !== 'active') {
+                    if (isWanted) {
+                        failures.push({ messageId: wanted.get(sequenceNumber)!, reason: `${message.state} messages cannot be deleted here` });
+                        wanted.delete(sequenceNumber);
+                        located.delete(sequenceNumber);
+                    }
+                    continue;
+                }
+                active++;
+                if (isWanted) {
+                    messagesToRead = active;
+                    atRisk = pendingAtRisk;
+                } else if (maxDeliveryCount === undefined || (message.deliveryCount || 0) + 1 >= maxDeliveryCount) {
+                    pendingAtRisk++;
+                }
+            }
+            from = page[page.length - 1].sequenceNumber!.add(1);
+        }
+
+        for (const [sequenceNumber, id] of [...wanted]) {
+            if (!located.has(sequenceNumber)) {
+                const reason = active >= MAX_DELETE_SCAN ? `not found in the first ${MAX_DELETE_SCAN} messages` : NOT_FOUND;
+                failures.push({ messageId: id, reason });
+                wanted.delete(sequenceNumber);
+            }
+        }
+
+        if (atRisk > 0 && maxDeliveryCount === undefined) {
+            throw new Error(
+                `Nothing was deleted. The delivery limit of ${queueName} could not be read, ` +
+                `so reading past the ${atRisk} message(s) in front could move them to the dead-letter queue.`
+            );
+        }
+        if (atRisk > 0) {
+            throw new Error(
+                `Nothing was deleted. ${atRisk} other message(s) in front are one delivery from the limit of ${maxDeliveryCount}, ` +
+                'and reading past them would move them to the dead-letter queue.'
+            );
+        }
+        return messagesToRead;
+    }
+
+    /**
+     * Lock messages from the front of the queue and complete the selected ones
+     */
+    private async completeSelected(receiver: ServiceBusReceiver, wanted: Map<string, string>, messagesToRead: number, failures: DeleteFailure[]): Promise<number> {
+        const held: ServiceBusReceivedMessage[] = [];
+        const seen = new Set<string>();
+        let deleted = 0;
+        let lockExpired = false;
+
+        try {
+            while (wanted.size > 0 && seen.size < messagesToRead && !lockExpired) {
+                const batch = await receiver.receiveMessages(Math.min(100, messagesToRead - seen.size), { maxWaitTimeInMs: 3000 });
+                if (batch.length === 0) {
+                    break;
+                }
+                for (const message of batch) {
+                    const sequenceNumber = message.sequenceNumber!.toString();
+                    // Seeing a message again means a lock ran out. Stop, so delivery
+                    // counts do not keep rising
+                    lockExpired = lockExpired || seen.has(sequenceNumber);
+                    seen.add(sequenceNumber);
+
+                    const id = wanted.get(sequenceNumber);
+                    if (id === undefined) {
+                        held.push(message);
+                        continue;
+                    }
+                    wanted.delete(sequenceNumber);
+                    try {
+                        await receiver.completeMessage(message);
+                        deleted++;
+                    } catch (error) {
+                        failures.push({ messageId: id, reason: (error as Error).message });
+                    }
+                }
+            }
+        } finally {
+            const results = await Promise.allSettled(held.map(message => receiver.abandonMessage(message)));
+            const notReleased = results.filter(result => result.status === 'rejected').length;
+            if (notReleased > 0) {
+                this.log(`${notReleased} messages could not be released now; they return when their lock expires`);
+            }
+        }
+
+        for (const id of wanted.values()) {
+            failures.push({ messageId: id, reason: 'message is locked by another receiver or no longer on the queue' });
+        }
+        return deleted;
     }
 
     /**
