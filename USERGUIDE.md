@@ -56,6 +56,8 @@ If an SSO sign-in has expired, MQ Explorer offers a terminal with the `aws sso l
 
 Enter the queue manager, host, port, channel, and a username and password if needed. If your user may not run admin commands, type the queue names under **Known queues**.
 
+The IBM MQ client is included on Windows and Linux with an Intel or AMD processor. On a Mac with Apple silicon, install it first: see [IBM's Homebrew page](https://github.com/ibm-messaging/homebrew-ibmmq). The other brokers need nothing extra.
+
 ### Kafka
 
 Enter the brokers as `host:port`, separated by commas. SSL and SASL are supported.

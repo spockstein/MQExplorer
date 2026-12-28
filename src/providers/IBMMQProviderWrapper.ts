@@ -32,7 +32,7 @@ export class IBMMQProviderWrapper implements IMQProvider {
             } catch (error) {
                 const errorMessage = `IBM MQ library not available: ${(error as Error).message}`;
                 this.outputChannel.appendLine(`❌ ${errorMessage}`);
-                throw new Error(`${errorMessage}\n\nTo use IBM MQ functionality, please install the IBM MQ client libraries:\n1. Download IBM MQ client from IBM website\n2. Install the client libraries\n3. Restart VS Code\n\nAlternatively, you can use other messaging providers like RabbitMQ, Kafka, Azure Service Bus, or AWS SQS.`);
+                throw new Error(`${errorMessage}\n\nTo use IBM MQ functionality, please install the IBM MQ client libraries:\n1. ${process.platform === 'darwin' ? 'Install the client with Homebrew, see https://github.com/ibm-messaging/homebrew-ibmmq' : 'Download and install the IBM MQ client from the IBM website'}\n2. Restart VS Code\n\nAlternatively, you can use other messaging providers like RabbitMQ, Kafka, Azure Service Bus, or AWS SQS.`);
             }
         }
         return this.actualProvider!; // We know it's not null at this point
