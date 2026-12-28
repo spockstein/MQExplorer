@@ -38,6 +38,16 @@ The Service Bus tests run one file at a time, because the emulator pauses for ab
 | `src/views`, `media` | Tree, Watch and pages |
 | `src/test/brokers` | Tests against real brokers |
 
+## Packages
+
+The IBM MQ client differs per system, so a release has three packages with the same version. Run the **Packages** workflow on GitHub, download the three files, and publish them together:
+
+```sh
+npx @vscode/vsce publish --packagePath mqexplorer-*-win32-x64.vsix mqexplorer-*-linux-x64.vsix mqexplorer-*-universal.vsix
+```
+
+Never publish without the universal one. macOS and all other systems use it.
+
 ## Rules that protect messages
 
 1. **Send, confirm, then remove.** Never the other way round. `src/core/bulkRunner.ts` does this for every broker.

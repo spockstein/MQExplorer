@@ -1,0 +1,47 @@
+name: Packages
+# Builds the files to upload to the Marketplace. It does not publish them.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/package.yml, .vscodeignore, package.json, package-lock.json, webpack.config.js]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: package (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # IBM offers a client to bundle for these two systems only
+          - { target: win32-x64, os: windows-latest }
+          - { target: linux-x64, os: ubuntu-latest }
+          # Without a target, for macOS and every other system. VS Code uses it when no package above fits
+          - { target: universal, os: ubuntu-latest, noClient: "1" }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+        env:
+          MQIJS_NOREDIST: ${{ matrix.noClient }}
+      - name: Build the package
+        run: |
+          name="mqexplorer-$(node -p "require('./package.json').version")-${{ matrix.target }}.vsix"
+          npx --yes @vscode/vsce@4 package ${{ matrix.noClient == '' && format('--target {0}', matrix.target) || '' }} --out "$name"
+          echo "VSIX=$name" >> "$GITHUB_ENV"
+      - name: Check the package
+        run: bash scripts/check-package.sh "$VSIX" ${{ matrix.target }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: "*.vsix"
+          if-no-files-found: error
+          compression-level: 0
