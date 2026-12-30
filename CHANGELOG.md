@@ -2,6 +2,16 @@
 
 All notable changes to the "mqexplorer" extension will be documented in this file.
 
+## [0.6.1] - 2026-12-30
+
+### Message browser
+- **XML view**: It is back for XML that is not strictly valid, such as an undeclared prefix, a bare `&` or a cut-off document. 0.6.0 hid it
+- **Colours**: XML and JSON are coloured again
+- **JSON view**: Shown again for bodies that start with a byte order mark
+- **IBM MQ**: Text in more code pages is shown as text, not as hex
+- **IBM MQ**: Bodies behind JMS (RFH2) and dead-letter headers are readable, and those headers are listed under Properties
+- Text that ends with a zero byte is shown as text
+
 ## [0.6.0] - 2026-12-28
 
 ### Important fix for ActiveMQ and Kafka

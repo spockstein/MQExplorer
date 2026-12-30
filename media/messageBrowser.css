@@ -7,3 +7,7 @@
 #list th:last-child { min-width: 180px; }
 #list td.body { width: 100%; max-width: 0; font-family: var(--vscode-editor-font-family); }
 #filter { width: 320px; }
+.code-name { color: var(--vscode-debugTokenExpression-name); }
+.code-string { color: var(--vscode-debugTokenExpression-string); }
+.code-number { color: var(--vscode-debugTokenExpression-number); }
+.code-comment { color: var(--vscode-descriptionForeground); }
