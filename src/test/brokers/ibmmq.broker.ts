@@ -45,3 +45,19 @@ test('a message that is gone is reported and no other message is touched', async
     await assert.rejects(provider.deleteMessage(QUEUE, 'not-a-key'), /no usable message ID/);
     assert.deepEqual(await bodies(), ['a', 'c']);
 });
+
+test('XML can be read as XML, also behind a JMS header', async () => {
+    const xml = '<soap:Env><soap:Body>R & D</soap:Body></soap:Env>';
+    const folder = '<jms><Dst>queue:///A</Dst></jms>'.padEnd(36);
+    const header = Buffer.alloc(40 + folder.length, ' ');
+    header.write('RFH ', 0);
+    [[2, 4], [header.length, 8], [546, 12], [1208, 16], [0, 28], [1208, 32], [folder.length, 36]].forEach(([value, at]) => header.writeInt32LE(value, at));
+    header.write('MQSTR   ', 20);
+    header.write(folder, 40);
+
+    await provider.putMessage(QUEUE, xml);
+    await provider.putMessage(QUEUE, Buffer.concat([header, Buffer.from(xml)]), { format: 'MQHRF2' });
+    const page = await provider.browseMessages(QUEUE, { limit: 2 });
+    assert.deepEqual(page.map(m => m.payload), [xml, xml]);
+    assert.equal(page[1].properties?.rfh2, folder.trimEnd());
+});

@@ -143,28 +143,71 @@
             })));
     }
 
-    function pretty(text, isXml) {
-        if (!isXml) {
-            try { return JSON.stringify(JSON.parse(text), null, 2); } catch { return undefined; }
+    // Above this size the body is laid out but not coloured, to keep the page quick
+    const COLOR_LIMIT = 200000;
+    const XML_TOKEN = /<!--[\s\S]*?(?:-->|$)|<!\[CDATA\[[\s\S]*?(?:\]\]>|$)|<\?[\s\S]*?(?:\?>|$)|<(?:[^<>"']|"[^"<]*"|'[^'<]*')*>|[^<]+|</g;
+    const JSON_TOKEN = /("(?:[^"\\]|\\.)*")(\s*:)?|\b(?:true|false|null)\b|-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
+
+    /** A list of [text, colour] parts, or undefined if the body is not JSON. */
+    function jsonParts(text) {
+        let shown;
+        try { shown = JSON.stringify(JSON.parse(text.replace(/^\uFEFF/, '')), null, 2); } catch { return undefined; }
+        if (shown.length > COLOR_LIMIT) { return [[shown]]; }
+        const parts = [];
+        let at = 0;
+        for (const match of shown.matchAll(JSON_TOKEN)) {
+            const token = match[1] || match[0];
+            parts.push([shown.slice(at, match.index)], [token, match[2] ? 'name' : match[1] ? 'string' : 'number']);
+            at = match.index + token.length;
         }
-        if (!/^\s*</.test(text) || new DOMParser().parseFromString(text, 'application/xml').querySelector('parsererror')) {
-            return undefined;
-        }
+        parts.push([shown.slice(at)]);
+        return parts;
+    }
+
+    /** The same for XML. It only has to look like XML: a cut or slightly wrong document is still worth reading. */
+    function xmlParts(text) {
+        const source = text.replace(/^[\s\uFEFF]+/, '');
+        if (!/^<[\w!?:]/.test(source) || !/<\/|\/>/.test(source)) { return undefined; }
+        const parts = [];
         let depth = 0;
-        return text.replace(/>\s*</g, '>\n<').split('\n').map(line => {
-            if (/^<\//.test(line)) { depth = Math.max(0, depth - 1); }
-            const out = '  '.repeat(depth) + line;
-            if (/^<[^!?/][^>]*[^/]>$/.test(line) || /^<[^!?/]>$/.test(line)) { depth++; }
-            return out;
-        }).join('\n');
+        let last = '';
+        for (const [token] of source.matchAll(XML_TOKEN)) {
+            const kind = /^<[!?]/.test(token) ? 'comment' : /^<\/.*>$/s.test(token) ? 'close' : /^<.*\/>$/s.test(token) ? 'single' : /^<.*>$/s.test(token) ? 'open' : 'text';
+            // Space between tags is replaced by the layout
+            if (kind === 'text' && !token.trim() && last !== 'text') { continue; }
+            if (kind === 'close') { depth = Math.max(0, depth - 1); }
+            if (last && kind !== 'text' && last !== 'text' && !(kind === 'close' && last === 'open')) {
+                parts.push(['\n' + '  '.repeat(Math.min(depth, 100))]);
+            }
+            if (kind === 'open') { depth++; }
+            last = kind;
+            if (kind === 'text' || kind === 'comment' || source.length > COLOR_LIMIT) {
+                parts.push([token, kind === 'comment' ? 'comment' : undefined]);
+                continue;
+            }
+            const [name] = /^<\/?[^\s>/]*/.exec(token);
+            parts.push([name, 'name']);
+            for (const piece of token.slice(name.length).match(/"[^"]*"|'[^']*'|[^\s"'=<>/]+|[\s=<>/"']/g) || []) {
+                parts.push([piece, /^["'].+/s.test(piece) ? 'string' : /^[\s=]$/.test(piece) ? undefined : /^[/>]$/.test(piece) ? 'name' : 'number']);
+            }
+        }
+        return source.length > COLOR_LIMIT ? [[parts.map(([part]) => part).join('')]] : parts;
+    }
+
+    function colored(parts) {
+        const node = el('pre', { tabindex: '0' });
+        for (const [text, color] of parts) {
+            node.append(color ? el('span', { class: `code-${color}` }, text) : text);
+        }
+        return node;
     }
 
     function drawDetails() {
         detail.hidden = !details;
         if (!details) { return; }
         const { row } = details;
-        const json = details.isText ? pretty(details.body, false) : undefined;
-        const xml = details.isText && json === undefined ? pretty(details.body, true) : undefined;
+        const json = details.readable ? jsonParts(details.body) : undefined;
+        const xml = details.readable && json === undefined ? xmlParts(details.body) : undefined;
         const omitted = el('div', { class: 'note' },
             `This body is ${size(row.size)}, over the "mqexplorer.messageSizeLimit" setting. `,
             button('Load Body', () => send('open', { key: row.key, withBody: true })));
@@ -174,9 +217,9 @@
         const dead = details.deadLetter;
 
         const tabs = {
-            text: ['Text', () => body(details.isText || details.omitted ? details.body : 'This body is not text. See the Hex tab.')],
-            json: json !== undefined && ['JSON', () => body(json)],
-            xml: xml !== undefined && ['XML', () => body(xml)],
+            text: ['Text', () => body(details.readable || details.omitted ? details.body : 'This body is not text. See the Hex tab.')],
+            json: json !== undefined && ['JSON', () => colored(json)],
+            xml: xml !== undefined && ['XML', () => colored(xml)],
             hex: ['Hex', () => el('div', {}, body(details.hex), details.hexCut ? el('p', { class: 'muted' }, 'Only the first 64 KB are shown.') : undefined)],
             properties: ['Properties', () => table(Object.entries(details.properties).filter(([, value]) => value !== undefined && value !== null && value !== ''))],
             history: dead && ['Dead-letter history', () => el('div', {},
@@ -188,7 +231,7 @@
         };
         const names = Object.keys(tabs).filter(name => tabs[name]);
         if (!tab || !names.includes(tab)) {
-            tab = names.includes(state.format) ? state.format : json !== undefined ? 'json' : xml !== undefined ? 'xml' : details.isText || details.omitted ? 'text' : 'hex';
+            tab = names.includes(state.format) ? state.format : json !== undefined ? 'json' : xml !== undefined ? 'xml' : details.readable || details.omitted ? 'text' : 'hex';
         }
         const choose = name => { tab = name; drawDetails(); document.getElementById(`tab-${name}`).focus(); };
         fill(detail,

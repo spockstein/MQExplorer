@@ -149,3 +149,43 @@ test('pages allow only their own scripts, and property pages none', () => {
     assert.equal(html.split('</script>').length - 1, 2);
     assert.equal(propertiesPage('t', { description: EVIL }).includes('<script>'), false);
 });
+
+function tabOf(payload: string, name: string): string | undefined {
+    const view = open('messageBrowser');
+    view.post(state());
+    view.post({ type: 'details', ...toDetails({ id: 'm', payload, properties: {} }, 1e7, false) });
+    const selected = view.document.querySelector('[role=tab][aria-selected=true]').id;
+    return selected === `tab-${name}` ? view.document.querySelector('#tab-content pre').textContent : undefined;
+}
+
+test('XML is laid out and coloured, also if a strict parser would refuse it', () => {
+    assert.equal(tabOf('<?xml version="1.0"?><a x="1>0"><b>text</b><c/><d></d><!-- n --></a>', 'xml'),
+        '<?xml version="1.0"?>\n<a x="1>0">\n  <b>text</b>\n  <c/>\n  <d></d>\n  <!-- n -->\n</a>');
+    for (const [why, xml] of Object.entries({
+        'unknown prefix': '<soap:Env><soap:Body>1</soap:Body></soap:Env>', 'bare ampersand': '<a><b>R & D</b></a>',
+        'two roots': '<a>1</a><b>2</b>', 'cut off': '<a><b>1</b><c', 'byte order mark': '\uFEFF<a><b>1</b></a>',
+        'space before the declaration': '\n <?xml version="1.0"?><a><b>1</b></a>', 'ending zero': '<a><b>1</b></a>\0'
+    })) {
+        const shown = tabOf(xml, 'xml');
+        assert.ok(shown, why);
+        assert.equal(shown.replace(/\s/g, ''), xml.replace(/[\s\uFEFF\0]/g, ''), why);
+    }
+    assert.equal(tabOf('<not xml', 'xml'), undefined);
+    const view = open('messageBrowser');
+    view.post(state());
+    view.post({ type: 'details', ...toDetails({ id: 'm', payload: '<a b="c">1</a>', properties: {} }, 1e6, false) });
+    assert.deepEqual([...view.document.querySelectorAll('#tab-content span')].map((s: any) => `${s.className}:${s.textContent}`),
+        ['code-name:<a', 'code-number:b', 'code-string:"c"', 'code-name:>', 'code-name:</a', 'code-name:>']);
+});
+
+test('JSON keeps its exact content when coloured, also after a byte order mark', () => {
+    const value = { 'a"b': [1, -2.5e30, true, null, 'x: "1"'], c: {} };
+    assert.equal(tabOf('\uFEFF' + JSON.stringify(value), 'json'), JSON.stringify(value, null, 2));
+});
+
+test('a large XML body is laid out quickly', () => {
+    const xml = `<a>${'<b c="d">1</b>'.repeat(70000)}</a>`;
+    const start = Date.now();
+    assert.equal(tabOf(xml, 'xml')?.split('\n').length, 70002);
+    assert.ok(Date.now() - start < 5000, `${Date.now() - start} ms`);
+});

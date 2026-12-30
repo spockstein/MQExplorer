@@ -41,7 +41,7 @@ import * as vscode from 'vscode';
 import { assertAllDeleted, DeleteFailure, NOT_FOUND } from '../core/deleteResult';
 import { buildQueueInquiry, parsePcf, PCF, PcfMessage, PcfValue } from '../core/pcf';
 import { describeMqQueue, fillTransmissionQueues, toQueueInfo } from '../core/mqQueue';
-import { decodeMqText, parseTransmissionHeader } from '../core/xqh';
+import { decodeMqText, parseTransmissionHeader, skipMqHeaders } from '../core/xqh';
 import { ConnectionManager } from '../services/connectionManager';
 
 /** Reason codes that mean the connection is gone. */
@@ -301,15 +301,16 @@ export class IBMMQProvider implements IMQProvider {
             codedCharSetId: mqmd.CodedCharSetId,
             ...(truncated ? { truncated: `only the first ${MAX_BROWSE_BYTES} bytes are shown` } : {})
         };
-        let payload: string;
         if (header) {
             properties.targetQueue = header.targetQueue;
             properties.targetQueueManager = header.targetQueueManager;
             properties.original = header.original;
-            payload = decodeMqText(header.body, header.original.codedCharSetId);
-        } else {
-            payload = format === 'MQSTR' ? decodeMqText(data, mqmd.CodedCharSetId) : data.toString('utf8');
         }
+        const inner = header
+            ? skipMqHeaders(header.body, header.original.format, header.original.codedCharSetId)
+            : skipMqHeaders(data, format, mqmd.CodedCharSetId);
+        Object.assign(properties, inner.headers);
+        const payload = header || inner.format === 'MQSTR' ? decodeMqText(inner.body, inner.codedCharSetId) : inner.body.toString('utf8');
 
         return {
             id: messageId,

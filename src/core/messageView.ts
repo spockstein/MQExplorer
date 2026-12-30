@@ -103,11 +103,17 @@ export function toDetails(message: Message, sizeLimit: number, withBody: boolean
     const bytes = bodyBytes(message);
     const omitted = !withBody && bytes.length > sizeLimit;
     const text = !omitted && isText(bytes);
+    // Some programs send the zero that ends a string. The rest can be read, but must not be edited
+    let end = bytes.length;
+    while (!omitted && end > 0 && bytes[end - 1] === 0) { end--; }
+    const shown = bytes.subarray(0, end);
+    const readable = text || (!omitted && end > 0 && isText(shown));
     return {
         row: toRow(message, false),
         omitted,
         isText: text,
-        body: omitted ? '' : text ? bytes.toString('utf8') : '',
+        readable,
+        body: omitted ? '' : readable ? shown.toString('utf8') : '',
         hex: omitted ? '' : hexDump(bytes.subarray(0, HEX_BYTES)),
         hexCut: !omitted && bytes.length > HEX_BYTES,
         properties: plain(message.properties ?? {}),

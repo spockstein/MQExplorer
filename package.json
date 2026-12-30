@@ -2,7 +2,7 @@
   "name": "mqexplorer",
   "displayName": "MQ Explorer",
   "description": "Find and fix stuck messages in RabbitMQ, Azure Service Bus, AWS SQS, IBM MQ, Kafka and ActiveMQ. Dead letters, resend, live counts, and read-only production.",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "publisher": "praxai",
   "icon": "resources/icon.png",
   "repository": {
